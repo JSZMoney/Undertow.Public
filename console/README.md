@@ -1,8 +1,9 @@
 # Undertow Rack
 
 A UAD Console-style mixer for your Mac's own audio, with no interface needed. Each app, your mic
-or interface inputs, and "everything else" get their own channel strips with AU/VST3 inserts
-(Undertow or anything else), aux effect buses, a monitor section and a record bus.
+or interface inputs, virtual inputs from other apps, and "everything else" get their own channel
+strips with a preamp slot and 6 AU/VST3 inserts (Undertow or anything else), 4 aux effect buses,
+a monitor section and a record bus.
 
 - Nothing is installed into the system: no audio driver, no admin password. It uses macOS's own
   audio-tap feature (macOS 14.2 or later), which only exists while the app is running with Power on.
@@ -37,15 +38,12 @@ Apps that aren't on any channel (and when there's no Other apps channel) play no
 
 Each channel strip, top to bottom:
 
-| Control | What it does |
+| Section | What it does |
 |---|---|
-| **Name** | Click for Rename, Move left/right, Remove. The bar above it is green when the source is live, grey when the app isn't running, red when the input isn't available. |
-| **PREAMP** + 4 insert slots | Click an empty slot to pick a plug-in. Click a loaded one to open it; right-click (or Ctrl-click) for Bypass, Replace, Remove. They run top to bottom. |
-| **AUX 1 / AUX 2** | Post-fader sends to the two effect buses. |
-| **PAN** | Double-click to centre. |
-| **S / M** | Solo (hear only soloed channels) and Mute (monitor mix and sends). |
-| **REC** | Puts the channel on the record bus (pre-fader, so the fader doesn't change the recording). |
-| **Fader** | -inf to +12 dB. Double-click for 0 dB; double-click the number to type a value. |
+| **Name** | Click for Rename, Move left/right, Remove. Under it: what the source is (App, Everything else, Virtual · device, input device). The bar on top is green when live, grey when the app isn't running, red when its device isn't connected. |
+| **INSERTS** | **PRE** (preamp slot) + inserts **1-6**, run top to bottom. Click an empty slot to pick a plug-in; click a loaded one to open it; right-click (or Ctrl-click) for Bypass, Replace, Remove. |
+| **SENDS** | **A1-A4**: how much goes to each aux bus. Drag the bar; double-click to turn it off. The colours match the aux returns. |
+| **OUTPUT** | **PAN** (double-click to centre), **S**olo, **M**ute, **REC** (puts the channel on the record bus, pre-fader), and the fader: -inf to +12 dB, double-click for 0 dB, or double-click the number to type a level. |
 
 **Virtual channels (V1, V2...)** are like Console's virtual inputs: another app (Ableton,
 Audition...) picks a loopback device as its *output*, and Rack gets it as a channel. Every stereo
@@ -58,14 +56,19 @@ pair of a loopback device is one V channel: channels 1-2 are V1, 3-4 are V2, and
 - Don't use the same loopback for V channels and the **Record bus out**: that would feed back, so
   Rack skips the record bus when they match.
 
-**AUX 1 / AUX 2** (middle): effect returns with 4 inserts each (put a reverb or delay here), a
-return fader and mute.
+**AUX 1-4** (middle): effect returns, each in its own colour, with 6 inserts (put a reverb, delay...
+here). **FED BY** lists the channels sending to it. **PRE-FADER / POST-FADER** sets whether
+channels send before or after their fader. **RETURN**: mute, **REC** (the return goes on the record
+bus when PRINT FX is on), and the return fader.
 
-**Monitor** (right): volume, **MUTE**, **DIM** (-20 dB) and **MONO**, plus:
-- **Monitor out**: your speakers or headphones (*System default* follows the menu bar).
-- **Record bus out**: send the record mix to a loopback device such as **Serato Virtual Audio**,
-  then pick that device as the input in Audition, OBS, Discord... **PRINT FX** on: the record bus
-  gets channels with their inserts plus the aux returns. Off: channels dry.
+**Monitor** (right): volume, **MUTE**, **DIM** (-20 dB) and **MONO**, 4 **monitor inserts** (e.g. a
+limiter or room correction on everything you hear), and **Plays on**: your speakers or headphones
+(*System default* follows the menu bar).
+
+**Record bus** (right, below): 4 **record inserts**, and **Sends to**: a loopback device such as
+**Serato Virtual Audio**, which you then pick as the input in Audition, OBS, Discord... **PRINT FX**
+on: channels with their inserts, plus aux returns that have REC on. Off: channels dry. "On it" lists
+what's being recorded.
 
 **Sessions** (top): Save, Save as..., New, Load and Delete named setups. Everything is also
 remembered between launches. Closing the window quits the app.

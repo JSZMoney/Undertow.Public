@@ -42,6 +42,11 @@ private:
     void closeAllEditors();
     void showScanner();
     void refreshAllSlots();
+    bool chainExists (PluginChain*);
+
+    // Routing summaries (who feeds each aux and the record bus) and strip subtitles
+    void updateRouting();
+    juce::String subtitleFor (const Mixer::Channel&);
 
     // Sessions
     juce::File sessionsFolder() const;
@@ -78,7 +83,7 @@ private:
     std::vector<std::unique_ptr<ui::ChannelStrip>> strips;
     juce::TextButton addButton { "+" };
     std::array<std::unique_ptr<ui::AuxStrip>, Mixer::numAux> auxStrips;
-    ui::MonitorPanel monitor { mixer };
+    ui::MonitorPanel monitor { mixer, *this };
 
     // Device lists shown in the monitor panel's menus
     std::vector<sysaudio::Device> shownOutputs, shownInputs;

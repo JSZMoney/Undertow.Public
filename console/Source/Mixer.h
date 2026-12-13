@@ -5,21 +5,24 @@
 #include "SystemAudio.h"
 
 // A Console-style mixer.
-//   Channel strip: source -> preamp slot + 4 inserts -> fader/pan/mute/solo -> monitor mix,
-//                  post-fader sends to 2 aux buses, and a pre-fader record send (Rec button).
-//   Aux bus:       sends -> 4 inserts -> return fader/mute -> monitor mix (and record mix
-//                  when Print FX is on).
-//   Monitor:       volume, mute, dim, mono -> monitor output.
-//   Record bus:    every Rec-enabled channel, with inserts (Print FX on) or dry (off).
+//   Channel strip: source -> preamp slot + 6 inserts -> fader/pan/mute/solo -> monitor mix,
+//                  sends to 4 aux buses (each bus picks pre- or post-fader), and a pre-fader
+//                  record send (REC button).
+//   Aux bus:       sends -> 6 inserts -> return fader/mute -> monitor mix, and the record
+//                  mix when Print FX and the bus's REC are on.
+//   Monitor:       sum -> 4 inserts -> volume, mute, dim, mono -> monitor output.
+//   Record bus:    every REC-enabled channel, with inserts (Print FX on) or dry (off)
+//                  -> 4 inserts -> record output.
 //
 // Controls are atomics, safe to set from the UI at any time. Structure changes (adding or
 // removing channels) happen on the message thread under a lock that render() only try-locks.
 class Mixer final : public sysaudio::RenderCallback
 {
 public:
-    static constexpr int numAux = 2;
-    static constexpr int channelSlots = 5; // slot 0 = preamp, 1-4 = inserts
-    static constexpr int auxSlots = 4;
+    static constexpr int numAux = 4;
+    static constexpr int channelSlots = 7; // slot 0 = preamp, 1-6 = inserts
+    static constexpr int auxSlots = 6;
+    static constexpr int busSlots = 4;     // monitor and record buses
     static constexpr float minDb = -90.0f; // at or below this, a fader/send is off
     static constexpr float maxDb = 12.0f;
 
@@ -40,7 +43,7 @@ public:
         std::unique_ptr<PluginChain> chain;
 
         std::atomic<float> faderDb { 0.0f }, pan { 0.0f }; // pan -1 (left) .. 1 (right)
-        std::atomic<float> sendDb[numAux] { { minDb }, { minDb } };
+        std::atomic<float> sendDb[numAux] { { minDb }, { minDb }, { minDb }, { minDb } };
         std::atomic<bool> mute { false }, solo { false }, rec { true };
         Meter meter;
 
@@ -58,9 +61,11 @@ public:
         std::unique_ptr<PluginChain> chain;
         std::atomic<float> faderDb { 0.0f };
         std::atomic<bool> mute { false };
+        std::atomic<bool> preFader { false }; // channels send before their fader
+        std::atomic<bool> rec { true };       // return goes to the record bus (with Print FX)
         Meter meter;
 
-        float gain = 0.0f; // audio thread
+        float gain = 0.0f, gainRec = 0.0f; // audio thread
         std::vector<float> l, r;
     };
 
@@ -79,6 +84,8 @@ public:
     Channel& getChannel (int index) { return *channels[(size_t) index]; }
     Channel* findChannel (int uid);
     Aux& getAux (int index) { return *aux[(size_t) index]; }
+    PluginChain& getMonitorChain() { return *monitorChain; }
+    PluginChain& getRecordChain() { return *recordChain; }
 
     // Sources for the engine, in channel order. Call this to build every engine Config: the
     // next prepare() matches channels to sources by this list.
@@ -109,6 +116,7 @@ private:
 
     std::vector<std::unique_ptr<Channel>> channels;
     std::array<std::unique_ptr<Aux>, numAux> aux;
+    std::unique_ptr<PluginChain> monitorChain, recordChain;
     juce::SpinLock structureLock;
     std::vector<int> pendingOrder;
     int nextUid = 1;

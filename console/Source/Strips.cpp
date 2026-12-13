@@ -2,6 +2,13 @@
 
 namespace ui
 {
+juce::Colour colours::aux (int index)
+{
+    static const juce::Colour list[] { juce::Colour (0xff4fa3e0), juce::Colour (0xff9b87f5),
+                                       juce::Colour (0xffe9a63a), juce::Colour (0xffe46f9f) };
+    return list[(size_t) juce::jlimit (0, 3, index)];
+}
+
 juce::String utf8 (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
 
 juce::String dbText (double db, bool showPlus)
@@ -39,10 +46,71 @@ void setupDbSlider (juce::Slider& s, double maxDb, double midDb)
 {
     s.setRange (Mixer::minDb, maxDb, 0.1);
     s.setSkewFactorFromMidPoint (midDb);
-    s.textFromValueFunction = [] (double v) { return dbText (v) + (v > Mixer::minDb ? " dB" : ""); };
+    s.textFromValueFunction = [] (double v) { return v > Mixer::minDb ? dbText (v) + " dB" : juce::String ("off"); };
     s.valueFromTextFunction = [] (const juce::String& t) {
-        return t.trim().startsWithIgnoreCase ("-inf") ? (double) Mixer::minDb : t.getDoubleValue();
+        const auto x = t.trim();
+        return x.startsWithIgnoreCase ("-inf") || x.startsWithIgnoreCase ("off") ? (double) Mixer::minDb : x.getDoubleValue();
     };
+}
+
+void drawSectionLabel (juce::Graphics& g, juce::Rectangle<int> r, const juce::String& text,
+                       juce::Colour colour = colours::dim)
+{
+    if (r.isEmpty())
+        return;
+    g.setColour (colour);
+    g.setFont (juce::Font (font (9.5f, true)).withExtraKerningFactor (0.08f));
+    g.drawText (text, r, juce::Justification::centredLeft, false);
+    const int textW = juce::GlyphArrangement::getStringWidthInt (juce::Font (font (9.5f, true)).withExtraKerningFactor (0.08f), text);
+    g.setColour (colours::stripEdge);
+    g.drawHorizontalLine (r.getCentreY(), (float) (r.getX() + textW + 6), (float) r.getRight());
+}
+
+void drawPanel (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour fill)
+{
+    g.setColour (fill);
+    g.fillRoundedRectangle (r, 4.0f);
+    g.setColour (colours::stripEdge);
+    g.drawRoundedRectangle (r, 4.0f, 1.0f);
+}
+
+void setupValueLabel (juce::Label& l)
+{
+    l.setFont (juce::Font (font (11.5f)));
+    l.setColour (juce::Label::textColourId, colours::text);
+    l.setColour (juce::Label::backgroundColourId, juce::Colours::black.withAlpha (0.35f));
+    l.setJustificationType (juce::Justification::centred);
+    l.setEditable (false, true);
+    l.setTooltip ("Double-click to type a level");
+}
+
+void bindFaderLabel (juce::Slider& fader, juce::Label& label)
+{
+    label.onTextChange = [&fader, &label] {
+        fader.setValue (fader.valueFromTextFunction (label.getText()), juce::sendNotificationSync);
+        label.setText (dbText (fader.getValue()), juce::dontSendNotification);
+    };
+}
+
+void setupSmallText (juce::Label& l, float size = 10.5f)
+{
+    l.setFont (juce::Font (font (size)));
+    l.setColour (juce::Label::textColourId, colours::dim);
+    l.setJustificationType (juce::Justification::topLeft);
+    l.setMinimumHorizontalScale (0.9f);
+    l.setInterceptsMouseClicks (false, false);
+}
+
+juce::Colour stateColour (sysaudio::SourceState s)
+{
+    switch (s)
+    {
+        case sysaudio::SourceState::live: return colours::accent;
+        case sysaudio::SourceState::notRunning: return colours::dim;
+        case sysaudio::SourceState::unavailable: return colours::mute;
+        case sysaudio::SourceState::off: break;
+    }
+    return colours::stripEdge.brighter (0.3f);
 }
 } // namespace
 
@@ -79,7 +147,6 @@ void ConsoleLook::drawRotarySlider (juce::Graphics& g, int x, int y, int w, int 
     const float angle = start + pos * (end - start);
     const bool bipolar = (bool) s.getProperties().getWithDefault ("bipolar", false);
 
-    // Track and value arcs
     const float arcR = radius - 2.0f;
     juce::Path track;
     track.addCentredArc (centre.x, centre.y, arcR, arcR, 0.0f, start, end, true);
@@ -95,7 +162,6 @@ void ConsoleLook::drawRotarySlider (juce::Graphics& g, int x, int y, int w, int 
         g.strokePath (value, juce::PathStrokeType (3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     }
 
-    // Cap
     const float capR = arcR - 5.0f;
     g.setGradientFill (juce::ColourGradient (juce::Colour (0xff3a434b), centre.x, centre.y - capR,
                                              juce::Colour (0xff20262b), centre.x, centre.y + capR, false));
@@ -112,6 +178,24 @@ void ConsoleLook::drawRotarySlider (juce::Graphics& g, int x, int y, int w, int 
 void ConsoleLook::drawLinearSlider (juce::Graphics& g, int x, int y, int w, int h, float pos, float minPos,
                                     float maxPos, juce::Slider::SliderStyle style, juce::Slider& s)
 {
+    if (style == juce::Slider::LinearBar)
+    {
+        // Send level: a coloured bar with its value written on it
+        const auto r = juce::Rectangle<float> ((float) x, (float) y, (float) w, (float) h);
+        g.setColour (juce::Colours::black.withAlpha (0.45f));
+        g.fillRoundedRectangle (r, 3.0f);
+        const bool off = s.getValue() <= s.getMinimum();
+        if (! off)
+        {
+            g.setColour (s.findColour (juce::Slider::trackColourId).withAlpha (0.8f));
+            g.fillRoundedRectangle (r.withRight (juce::jmax (r.getX() + 3.0f, pos)), 3.0f);
+        }
+        g.setColour (off ? colours::dim.withAlpha (0.7f) : colours::text);
+        g.setFont (juce::Font (font (10.5f, ! off)));
+        g.drawText (s.getTextFromValue (s.getValue()), r.reduced (4.0f, 0.0f), juce::Justification::centred, false);
+        return;
+    }
+
     if (style != juce::Slider::LinearVertical)
     {
         LookAndFeel_V4::drawLinearSlider (g, x, y, w, h, pos, minPos, maxPos, style, s);
@@ -121,19 +205,21 @@ void ConsoleLook::drawLinearSlider (juce::Graphics& g, int x, int y, int w, int 
     const float cx = (float) x + (float) w * 0.5f;
     const float top = (float) y + 6.0f, bottom = (float) (y + h) - 6.0f;
 
-    // Groove and scale marks
     g.setColour (juce::Colours::black.withAlpha (0.6f));
     g.fillRoundedRectangle (cx - 2.5f, top, 5.0f, bottom - top, 2.5f);
 
-    g.setColour (colours::dim.withAlpha (0.5f));
+    // Scale
+    g.setFont (juce::Font (font (8.5f)));
     for (double db : { 12.0, 6.0, 0.0, -6.0, -12.0, -24.0, -48.0 })
     {
         const float py = (float) s.getPositionOfValue (db);
-        const float len = db == 0.0 ? 9.0f : 5.0f;
-        g.drawHorizontalLine ((int) py, cx - 7.0f - len, cx - 7.0f);
+        const float len = db == 0.0 ? 8.0f : 4.0f;
+        g.setColour (colours::dim.withAlpha (db == 0.0 ? 0.8f : 0.5f));
+        g.drawHorizontalLine ((int) py, cx - 6.0f - len, cx - 6.0f);
+        g.drawText (juce::String ((int) db), juce::Rectangle<float> ((float) x, py - 5.0f, cx - 16.0f - (float) x, 10.0f),
+                    juce::Justification::centredRight, false);
     }
 
-    // Cap
     const float capW = juce::jmin (30.0f, (float) w - 4.0f), capH = 34.0f;
     const auto cap = juce::Rectangle<float> (capW, capH).withCentre ({ cx, pos });
     g.setGradientFill (juce::ColourGradient (juce::Colour (0xff4a545c), cap.getX(), cap.getY(),
@@ -179,7 +265,7 @@ void LevelMeter::setPeaks (float left, float right)
     bool changed = false;
     for (int i = 0; i < 2; ++i)
     {
-        const float v = juce::jmax (in[i], shown[i] - 0.025f); // fall ~ 50 dB/s
+        const float v = juce::jmax (in[i], shown[i] - 0.025f); // falls ~50 dB/s
         if (v >= hold[i] || --holdTicks[i] <= 0)
         {
             hold[i] = juce::jmax (v, hold[i] - 0.01f);
@@ -225,17 +311,18 @@ void LevelMeter::paint (juce::Graphics& g)
         }
     }
 
-    // 0 dB tick
     g.setColour (colours::text.withAlpha (0.25f));
     const float zero = area.getBottom() - (60.0f / 66.0f) * h;
     g.drawHorizontalLine ((int) zero, area.getX(), area.getRight());
 }
 
 //==============================================================================
-InsertSlot::InsertSlot (SlotHost& h, PluginChain& c, int s, bool pre, juce::String o)
-    : host (h), chain (c), slot (s), preamp (pre), owner (std::move (o))
+InsertSlot::InsertSlot (SlotHost& h, PluginChain& c, int s, juce::String t, bool pre, juce::String o)
+    : host (h), chain (c), slot (s), tag (std::move (t)), preamp (pre), owner (std::move (o))
 {
     setMouseCursor (juce::MouseCursor::PointingHandCursor);
+    setTooltip (preamp ? "Preamp slot: the first plug-in in the chain.\nClick to choose; right-click for options."
+                       : "Insert " + tag + ". Click to choose a plug-in, or open the loaded one.\nRight-click for Bypass / Replace / Remove.");
 }
 
 void InsertSlot::paint (juce::Graphics& g)
@@ -246,36 +333,100 @@ void InsertSlot::paint (juce::Graphics& g)
     const bool bypassed = chain.isBypassed (slot);
     const bool filled = plugin != nullptr || loading;
 
-    g.setColour (filled ? colours::slot.brighter (0.08f) : colours::slot.darker (0.25f));
+    g.setColour (filled ? colours::slot.brighter (0.1f) : colours::slot.darker (0.2f));
     g.fillRoundedRectangle (r, 3.0f);
 
-    g.setColour (bypassed && filled ? colours::bypass : (preamp ? colours::accent.withAlpha (filled ? 0.9f : 0.45f)
-                                                                : juce::Colours::black.withAlpha (0.5f)));
-    g.drawRoundedRectangle (r, 3.0f, preamp || bypassed ? 1.2f : 1.0f);
+    // Tag column
+    const auto tagArea = getLocalBounds().removeFromLeft (preamp ? 30 : 18);
+    g.setColour (preamp ? colours::accent.withAlpha (0.25f) : juce::Colours::black.withAlpha (0.2f));
+    g.fillRoundedRectangle (tagArea.toFloat().reduced (0.5f), 3.0f);
+    g.setColour (preamp ? colours::accent : colours::dim);
+    g.setFont (juce::Font (font (preamp ? 9.0f : 10.0f, true)));
+    g.drawText (tag, tagArea, juce::Justification::centred, false);
+
+    g.setColour (bypassed && filled ? colours::bypass : juce::Colours::black.withAlpha (0.5f));
+    g.drawRoundedRectangle (r, 3.0f, bypassed && filled ? 1.3f : 1.0f);
 
     juce::String text;
     if (loading)
         text = "Loading...";
     else if (plugin != nullptr)
-        text = chain.getSlotName (slot);
+        text = chain.getSlotName (slot) + (bypassed ? " (off)" : "");
     else
-        text = preamp ? "PREAMP" : "";
+        text = juce::String::fromUTF8 ("\xe2\x80\x93");
 
     g.setFont (juce::Font (font (11.5f, plugin != nullptr && ! bypassed)));
-    g.setColour (! filled ? colours::dim.withAlpha (0.6f) : (bypassed ? colours::dim : colours::text));
-    g.drawFittedText (text, getLocalBounds().reduced (5, 0), juce::Justification::centred, 1, 0.7f);
-
-    if (! filled && ! preamp)
-    {
-        g.setColour (colours::dim.withAlpha (0.35f));
-        g.fillEllipse (r.getCentreX() - 1.5f, r.getCentreY() - 1.5f, 3.0f, 3.0f);
-    }
+    g.setColour (! filled ? colours::dim.withAlpha (0.45f) : (bypassed ? colours::dim : colours::text));
+    g.drawFittedText (text, getLocalBounds().withTrimmedLeft (tagArea.getWidth() + 4).withTrimmedRight (4),
+                      juce::Justification::centredLeft, 1, 0.75f);
 }
 
 void InsertSlot::mouseUp (const juce::MouseEvent& e)
 {
     if (e.mouseWasClicked() && getLocalBounds().contains (e.getPosition()))
         host.slotClicked (chain, slot, *this, owner, e.mods.isPopupMenu());
+}
+
+SlotList::SlotList (SlotHost& host, PluginChain& chain, bool firstIsPreamp, const juce::String& owner)
+    : hasPreamp (firstIsPreamp)
+{
+    for (int i = 0; i < chain.getNumSlots(); ++i)
+    {
+        const bool pre = firstIsPreamp && i == 0;
+        const juce::String tag = pre ? "PRE" : juce::String (firstIsPreamp ? i : i + 1);
+        slots.push_back (std::make_unique<InsertSlot> (host, chain, i, tag, pre, owner));
+        addAndMakeVisible (*slots.back());
+    }
+}
+
+int SlotList::preferredHeight() const
+{
+    return (int) slots.size() * 23 + (hasPreamp ? 4 : 0);
+}
+
+void SlotList::resized()
+{
+    auto r = getLocalBounds();
+    for (size_t i = 0; i < slots.size(); ++i)
+    {
+        slots[i]->setBounds (r.removeFromTop (21));
+        r.removeFromTop (hasPreamp && i == 0 ? 6 : 2);
+    }
+}
+
+void SlotList::refresh()
+{
+    for (auto& s : slots)
+        s->refresh();
+}
+
+//==============================================================================
+SendRow::SendRow (int k) : auxIndex (k)
+{
+    slider.setSliderStyle (juce::Slider::LinearBar);
+    slider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+    setupDbSlider (slider, 6.0, -18.0);
+    slider.setDoubleClickReturnValue (true, Mixer::minDb);
+    slider.setColour (juce::Slider::trackColourId, colours::aux (k));
+    slider.setVelocityBasedMode (false);
+    slider.setSliderSnapsToMousePosition (false); // drag from the current level, don't jump
+    slider.setTooltip ("Send to AUX " + juce::String (k + 1) + ". Drag to set; double-click to turn off.");
+    addAndMakeVisible (slider);
+}
+
+void SendRow::paint (juce::Graphics& g)
+{
+    const auto tagArea = getLocalBounds().removeFromLeft (26).reduced (0, 2);
+    g.setColour (colours::aux (auxIndex));
+    g.fillRoundedRectangle (tagArea.toFloat(), 3.0f);
+    g.setColour (juce::Colours::black);
+    g.setFont (juce::Font (font (10.0f, true)));
+    g.drawText ("A" + juce::String (auxIndex + 1), tagArea, juce::Justification::centred, false);
+}
+
+void SendRow::resized()
+{
+    slider.setBounds (getLocalBounds().withTrimmedLeft (30).reduced (0, 2));
 }
 
 //==============================================================================
@@ -315,63 +466,30 @@ void setupToggle (juce::TextButton& b, juce::Colour on)
 }
 
 //==============================================================================
-namespace
-{
-juce::Colour stateColour (sysaudio::SourceState s)
-{
-    switch (s)
-    {
-        case sysaudio::SourceState::live: return colours::accent;
-        case sysaudio::SourceState::notRunning: return colours::dim;
-        case sysaudio::SourceState::unavailable: return colours::mute;
-        case sysaudio::SourceState::off: break;
-    }
-    return colours::stripEdge.brighter (0.3f);
-}
-
-void setupValueLabel (juce::Label& l)
-{
-    l.setFont (juce::Font (font (11.0f)));
-    l.setColour (juce::Label::textColourId, colours::text);
-    l.setColour (juce::Label::backgroundColourId, juce::Colours::black.withAlpha (0.35f));
-    l.setJustificationType (juce::Justification::centred);
-    l.setEditable (false, true);
-}
-
-void bindFaderLabel (juce::Slider& fader, juce::Label& label)
-{
-    label.onTextChange = [&fader, &label] {
-        fader.setValue (fader.valueFromTextFunction (label.getText()), juce::sendNotificationSync);
-        label.setText (dbText (fader.getValue()), juce::dontSendNotification);
-    };
-}
-} // namespace
-
-ChannelStrip::ChannelStrip (Mixer::Channel& c, SlotHost& host) : channel (c)
+ChannelStrip::ChannelStrip (Mixer::Channel& c, SlotHost& host)
+    : channel (c), slots (host, *c.chain, true, c.name)
 {
     nameButton.setButtonText (channel.name);
-    nameButton.setColour (juce::TextButton::buttonColourId, colours::strip.brighter (0.06f));
+    nameButton.setColour (juce::TextButton::buttonColourId, colours::strip.brighter (0.08f));
     nameButton.onClick = [this] { if (onNameClicked) onNameClicked(); };
     addAndMakeVisible (nameButton);
 
-    for (int i = 0; i < Mixer::channelSlots; ++i)
-    {
-        slots.push_back (std::make_unique<InsertSlot> (host, *channel.chain, i, i == 0, channel.name));
-        addAndMakeVisible (*slots.back());
-    }
+    setupSmallText (subtitle, 10.0f);
+    subtitle.setJustificationType (juce::Justification::centred);
+    addAndMakeVisible (subtitle);
+
+    addAndMakeVisible (slots);
 
     for (int k = 0; k < Mixer::numAux; ++k)
     {
-        auto& s = (k == 0 ? send1 : send2).slider;
-        setupDbSlider (s, 6.0, -18.0);
-        s.setDoubleClickReturnValue (true, Mixer::minDb);
+        sends[(size_t) k] = std::make_unique<SendRow> (k);
+        auto& s = sends[(size_t) k]->slider;
         s.onValueChange = [this, k, &s] {
             channel.sendDb[k] = (float) s.getValue();
             if (onChanged) onChanged();
         };
+        addAndMakeVisible (*sends[(size_t) k]);
     }
-    addAndMakeVisible (send1);
-    addAndMakeVisible (send2);
 
     pan.slider.setRange (-1.0, 1.0, 0.01);
     pan.slider.getProperties().set ("bipolar", true);
@@ -390,8 +508,8 @@ ChannelStrip::ChannelStrip (Mixer::Channel& c, SlotHost& host) : channel (c)
     setupToggle (mute, colours::mute);
     setupToggle (rec, colours::rec);
     solo.setTooltip ("Solo: hear only soloed channels");
-    mute.setTooltip ("Mute this channel in the monitor mix and its aux sends");
-    rec.setTooltip ("Send this channel to the record bus (pre-fader)");
+    mute.setTooltip ("Mute: take this channel out of the monitor mix and its sends");
+    rec.setTooltip ("Record: put this channel on the record bus (pre-fader)");
     solo.onClick = [this] { channel.solo = solo.getToggleState(); if (onChanged) onChanged(); };
     mute.onClick = [this] { channel.mute = mute.getToggleState(); if (onChanged) onChanged(); };
     rec.onClick = [this] { channel.rec = rec.getToggleState(); if (onChanged) onChanged(); };
@@ -418,8 +536,8 @@ ChannelStrip::ChannelStrip (Mixer::Channel& c, SlotHost& host) : channel (c)
 void ChannelStrip::refreshControls()
 {
     nameButton.setButtonText (channel.name);
-    send1.slider.setValue (channel.sendDb[0].load(), juce::dontSendNotification);
-    send2.slider.setValue (channel.sendDb[1].load(), juce::dontSendNotification);
+    for (int k = 0; k < Mixer::numAux; ++k)
+        sends[(size_t) k]->slider.setValue (channel.sendDb[k].load(), juce::dontSendNotification);
     pan.slider.setValue (channel.pan.load(), juce::dontSendNotification);
     solo.setToggleState (channel.solo.load(), juce::dontSendNotification);
     mute.setToggleState (channel.mute.load(), juce::dontSendNotification);
@@ -429,11 +547,7 @@ void ChannelStrip::refreshControls()
     refreshSlots();
 }
 
-void ChannelStrip::refreshSlots()
-{
-    for (auto& s : slots)
-        s->refresh();
-}
+void ChannelStrip::refreshSlots() { slots.refresh(); }
 
 void ChannelStrip::setState (sysaudio::SourceState s, const juce::String& detail)
 {
@@ -445,6 +559,11 @@ void ChannelStrip::setState (sysaudio::SourceState s, const juce::String& detail
     nameButton.setTooltip (detail);
 }
 
+void ChannelStrip::setSubtitle (const juce::String& text)
+{
+    subtitle.setText (text, juce::dontSendNotification);
+}
+
 void ChannelStrip::tickMeters()
 {
     const auto [l, r] = channel.meter.take();
@@ -454,73 +573,90 @@ void ChannelStrip::tickMeters()
 void ChannelStrip::paint (juce::Graphics& g)
 {
     auto r = getLocalBounds().toFloat().reduced (2.0f, 0.0f);
-    g.setColour (colours::strip);
-    g.fillRoundedRectangle (r, 4.0f);
-    g.setColour (colours::stripEdge);
-    g.drawRoundedRectangle (r, 4.0f, 1.0f);
+    drawPanel (g, r, colours::strip);
 
-    // Source state: a coloured bar along the top
     g.setColour (stateColour (state));
     g.fillRoundedRectangle (r.withHeight (3.0f).reduced (6.0f, 0.0f), 1.5f);
 
-    // Section separators
-    g.setColour (colours::stripEdge);
-    for (auto* c : { (juce::Component*) &send1, (juce::Component*) &solo, (juce::Component*) &fader })
-        g.drawHorizontalLine (c->getY() - 4, r.getX() + 6.0f, r.getRight() - 6.0f);
+    drawSectionLabel (g, insertsLabel, "INSERTS");
+    drawSectionLabel (g, sendsLabel, "SENDS");
+    drawSectionLabel (g, outputLabel, "OUTPUT");
 }
 
 void ChannelStrip::resized()
 {
-    auto r = getLocalBounds().reduced (7, 6);
-    r.removeFromTop (2);
+    auto r = getLocalBounds().reduced (8, 0);
+    r.removeFromTop (7);
     nameButton.setBounds (r.removeFromTop (24));
-    r.removeFromTop (6);
+    subtitle.setBounds (r.removeFromTop (layout::headerHeight - 31));
 
-    for (int i = 0; i < (int) slots.size(); ++i)
-    {
-        slots[(size_t) i]->setBounds (r.removeFromTop (i == 0 ? 24 : 21));
-        r.removeFromTop (i == 0 ? 5 : 2);
-    }
+    insertsLabel = r.removeFromTop (16);
+    slots.setBounds (r.removeFromTop (slots.preferredHeight()));
 
-    r.removeFromTop (8);
-    auto sends = r.removeFromTop (50);
-    send1.setBounds (sends.removeFromLeft (sends.getWidth() / 2));
-    send2.setBounds (sends);
-    pan.setBounds (r.removeFromTop (50).withSizeKeepingCentre (44, 50));
+    r.removeFromTop (4);
+    sendsLabel = r.removeFromTop (16);
+    for (auto& s : sends)
+        s->setBounds (r.removeFromTop (22));
 
-    r.removeFromTop (8);
-    auto buttons = r.removeFromTop (22);
-    solo.setBounds (buttons.removeFromLeft (buttons.getWidth() / 2).reduced (1, 0));
-    mute.setBounds (buttons.reduced (1, 0));
-    r.removeFromTop (3);
-    rec.setBounds (r.removeFromTop (20).reduced (1, 0));
+    r.removeFromTop (4);
+    outputLabel = r.removeFromTop (16);
+    auto row = r.removeFromTop (54);
+    pan.setBounds (row.removeFromLeft (48));
+    row.removeFromLeft (6);
+    auto sm = row.removeFromTop (24);
+    solo.setBounds (sm.removeFromLeft (sm.getWidth() / 2).reduced (1, 0));
+    mute.setBounds (sm.reduced (1, 0));
+    row.removeFromTop (4);
+    rec.setBounds (row.removeFromTop (22).reduced (1, 0));
 
-    r.removeFromTop (8);
-    faderValue.setBounds (r.removeFromBottom (18));
-    r.removeFromBottom (4);
-    meter.setBounds (r.removeFromRight (12).reduced (0, 6));
-    r.removeFromRight (2);
-    fader.setBounds (r);
+    auto bottom = getLocalBounds().reduced (8, 0).withTop (layout::faderTop);
+    faderValue.setBounds (bottom.removeFromBottom (24).reduced (0, 3));
+    bottom.removeFromBottom (2);
+    meter.setBounds (bottom.removeFromRight (14).reduced (0, 6));
+    bottom.removeFromRight (2);
+    fader.setBounds (bottom);
 }
 
 //==============================================================================
-AuxStrip::AuxStrip (Mixer::Aux& a, SlotHost& host) : aux (a)
+AuxStrip::AuxStrip (int i, Mixer::Aux& a, SlotHost& host)
+    : aux (a), index (i), slots (host, *a.chain, false, a.name)
 {
     nameLabel.setText (aux.name, juce::dontSendNotification);
     nameLabel.setFont (juce::Font (font (13.0f, true)));
     nameLabel.setJustificationType (juce::Justification::centred);
-    nameLabel.setColour (juce::Label::backgroundColourId, colours::accent.withAlpha (0.18f));
+    nameLabel.setColour (juce::Label::backgroundColourId, colours::aux (index));
+    nameLabel.setColour (juce::Label::textColourId, juce::Colours::black);
     addAndMakeVisible (nameLabel);
 
-    for (int i = 0; i < Mixer::auxSlots; ++i)
-    {
-        slots.push_back (std::make_unique<InsertSlot> (host, *aux.chain, i, false, aux.name));
-        addAndMakeVisible (*slots.back());
-    }
+    setupSmallText (subtitle, 10.0f);
+    subtitle.setJustificationType (juce::Justification::centred);
+    subtitle.setText ("Effects return", juce::dontSendNotification);
+    addAndMakeVisible (subtitle);
+
+    addAndMakeVisible (slots);
+
+    setupSmallText (fedBy);
+    addAndMakeVisible (fedBy);
+
+    prePost.setClickingTogglesState (true);
+    prePost.setColour (juce::TextButton::buttonOnColourId, colours::aux (index).withAlpha (0.8f));
+    prePost.setTooltip ("POST: channels send after their fader (fader changes the send).\n"
+                        "PRE: channels send before their fader (independent of it).");
+    prePost.onClick = [this] {
+        aux.preFader = prePost.getToggleState();
+        prePost.setButtonText (aux.preFader ? "PRE-FADER" : "POST-FADER");
+        if (onChanged) onChanged();
+    };
+    addAndMakeVisible (prePost);
 
     setupToggle (mute, colours::mute);
+    setupToggle (rec, colours::rec);
+    mute.setTooltip ("Mute this return");
+    rec.setTooltip ("Put this return on the record bus (when PRINT FX is on)");
     mute.onClick = [this] { aux.mute = mute.getToggleState(); if (onChanged) onChanged(); };
+    rec.onClick = [this] { aux.rec = rec.getToggleState(); if (onChanged) onChanged(); };
     addAndMakeVisible (mute);
+    addAndMakeVisible (rec);
 
     setupFader (fader);
     fader.onValueChange = [this] {
@@ -541,15 +677,20 @@ AuxStrip::AuxStrip (Mixer::Aux& a, SlotHost& host) : aux (a)
 void AuxStrip::refreshControls()
 {
     mute.setToggleState (aux.mute.load(), juce::dontSendNotification);
+    rec.setToggleState (aux.rec.load(), juce::dontSendNotification);
+    prePost.setToggleState (aux.preFader.load(), juce::dontSendNotification);
+    prePost.setButtonText (aux.preFader ? "PRE-FADER" : "POST-FADER");
     fader.setValue (aux.faderDb.load(), juce::dontSendNotification);
     faderValue.setText (dbText (fader.getValue()), juce::dontSendNotification);
     refreshSlots();
 }
 
-void AuxStrip::refreshSlots()
+void AuxStrip::refreshSlots() { slots.refresh(); }
+
+void AuxStrip::setFedBy (const juce::String& text)
 {
-    for (auto& s : slots)
-        s->refresh();
+    if (fedBy.getText() != text)
+        fedBy.setText (text, juce::dontSendNotification);
 }
 
 void AuxStrip::tickMeters()
@@ -561,51 +702,58 @@ void AuxStrip::tickMeters()
 void AuxStrip::paint (juce::Graphics& g)
 {
     auto r = getLocalBounds().toFloat().reduced (2.0f, 0.0f);
-    g.setColour (colours::strip.darker (0.15f));
-    g.fillRoundedRectangle (r, 4.0f);
-    g.setColour (colours::stripEdge);
-    g.drawRoundedRectangle (r, 4.0f, 1.0f);
+    drawPanel (g, r, colours::strip.darker (0.18f));
+    g.setColour (colours::aux (index));
+    g.fillRoundedRectangle (r.withHeight (3.0f).reduced (6.0f, 0.0f), 1.5f);
 
-    g.setColour (colours::dim.withAlpha (0.7f));
-    g.setFont (juce::Font (font (10.0f)));
-    const auto note = juce::Rectangle<int> (getWidth(), 60).withY (slots.back()->getBottom() + 16).reduced (10, 0);
-    g.drawFittedText ("Effects return.\nTurn up AUX sends on channels to feed it.", note,
-                      juce::Justification::centredTop, 4);
+    drawSectionLabel (g, insertsLabel, "INSERTS");
+    drawSectionLabel (g, fedLabel, "FED BY", colours::aux (index));
+    drawSectionLabel (g, outputLabel, "RETURN");
 }
 
 void AuxStrip::resized()
 {
-    auto r = getLocalBounds().reduced (7, 6);
-    r.removeFromTop (2);
+    auto r = getLocalBounds().reduced (8, 0);
+    r.removeFromTop (7);
     nameLabel.setBounds (r.removeFromTop (24));
-    r.removeFromTop (6);
-    r.removeFromTop (29); // lines up with the channels' preamp slot
+    subtitle.setBounds (r.removeFromTop (layout::headerHeight - 31));
 
-    for (auto& s : slots)
-    {
-        s->setBounds (r.removeFromTop (21));
-        r.removeFromTop (2);
-    }
+    insertsLabel = r.removeFromTop (16);
+    slots.setBounds (r.removeFromTop (slots.preferredHeight()));
 
-    // Line up with the channels' buttons and fader
-    r.removeFromTop (8 + 50 + 50 + 8 + 22 + 3);
-    mute.setBounds (r.removeFromTop (20).reduced (1, 0));
+    r.removeFromTop (4);
+    fedLabel = r.removeFromTop (16);
+    auto fed = r.removeFromTop (88 + 4 + 16 + 54 - 26 - 22 - 8);
+    prePost.setBounds (r.removeFromTop (22));
+    fedBy.setBounds (fed);
 
     r.removeFromTop (8);
-    faderValue.setBounds (r.removeFromBottom (18));
-    r.removeFromBottom (4);
-    meter.setBounds (r.removeFromRight (12).reduced (0, 6));
-    r.removeFromRight (2);
-    fader.setBounds (r);
+    outputLabel = r.removeFromTop (16);
+    auto row = r.removeFromTop (22);
+    mute.setBounds (row.removeFromLeft (row.getWidth() / 2).reduced (1, 0));
+    rec.setBounds (row.reduced (1, 0));
+
+    auto bottom = getLocalBounds().reduced (8, 0).withTop (layout::faderTop);
+    faderValue.setBounds (bottom.removeFromBottom (24).reduced (0, 3));
+    bottom.removeFromBottom (2);
+    meter.setBounds (bottom.removeFromRight (14).reduced (0, 6));
+    bottom.removeFromRight (2);
+    fader.setBounds (bottom);
 }
 
 //==============================================================================
-MonitorPanel::MonitorPanel (Mixer& m) : mixer (m)
+MonitorPanel::MonitorPanel (Mixer& m, SlotHost& host)
+    : mixer (m), monitorSlots (host, m.getMonitorChain(), false, "Monitor"),
+      recordSlots (host, m.getRecordChain(), false, "Record bus")
 {
-    title.setFont (juce::Font (font (13.0f, true)));
-    title.setJustificationType (juce::Justification::centred);
-    title.setColour (juce::Label::backgroundColourId, colours::accent.withAlpha (0.18f));
-    addAndMakeVisible (title);
+    for (auto* t : { &title, &recordTitle })
+    {
+        t->setFont (juce::Font (font (13.0f, true)));
+        t->setJustificationType (juce::Justification::centred);
+        addAndMakeVisible (*t);
+    }
+    title.setColour (juce::Label::backgroundColourId, colours::accent.withAlpha (0.25f));
+    recordTitle.setColour (juce::Label::backgroundColourId, colours::rec.withAlpha (0.3f));
 
     setupKnobSlider (volume);
     setupDbSlider (volume, 6.0, -20.0);
@@ -613,7 +761,7 @@ MonitorPanel::MonitorPanel (Mixer& m) : mixer (m)
     volume.setDoubleClickReturnValue (true, 0.0);
     volume.onValueChange = [this] {
         mixer.monitorDb = (float) volume.getValue();
-        volumeValue.setText (dbText (volume.getValue()) + " dB", juce::dontSendNotification);
+        volumeValue.setText (volume.getTextFromValue (volume.getValue()), juce::dontSendNotification);
         if (onChanged) onChanged();
     };
     addAndMakeVisible (volume);
@@ -628,6 +776,7 @@ MonitorPanel::MonitorPanel (Mixer& m) : mixer (m)
     muteButton.onClick = [this] { mixer.monitorMute = muteButton.getToggleState(); if (onChanged) onChanged(); };
     dimButton.onClick = [this] { mixer.dim = dimButton.getToggleState(); if (onChanged) onChanged(); };
     monoButton.onClick = [this] { mixer.mono = monoButton.getToggleState(); if (onChanged) onChanged(); };
+    muteButton.setTooltip ("Silence the speakers/headphones (the record bus keeps going)");
     dimButton.setTooltip ("Turn the monitor down 20 dB");
     monoButton.setTooltip ("Sum the monitor mix to mono");
     addAndMakeVisible (muteButton);
@@ -636,25 +785,27 @@ MonitorPanel::MonitorPanel (Mixer& m) : mixer (m)
 
     addAndMakeVisible (mainMeter);
     addAndMakeVisible (recordMeter);
+    addAndMakeVisible (monitorSlots);
+    addAndMakeVisible (recordSlots);
 
     for (auto* l : { &outputLabel, &recordLabel })
     {
-        l->setFont (juce::Font (font (11.0f, true)));
+        l->setFont (juce::Font (font (10.5f, true)));
         l->setColour (juce::Label::textColourId, colours::dim);
         addAndMakeVisible (*l);
     }
-    for (auto* b : { &outputBox, &recordBox })
-        addAndMakeVisible (*b);
+    addAndMakeVisible (outputBox);
+    addAndMakeVisible (recordBox);
 
     setupToggle (printFx, colours::rec);
-    printFx.setTooltip ("On: the record bus gets channels with their inserts and the aux returns.\n"
+    printFx.setTooltip ("On: the record bus gets channels with their inserts, plus aux returns that have REC on.\n"
                         "Off: it gets the channels dry (before the preamp and inserts).");
     printFx.onClick = [this] { mixer.printFx = printFx.getToggleState(); if (onChanged) onChanged(); };
     addAndMakeVisible (printFx);
 
-    recordStatus.setFont (juce::Font (font (10.5f)));
-    recordStatus.setColour (juce::Label::textColourId, colours::dim);
-    recordStatus.setJustificationType (juce::Justification::topLeft);
+    setupSmallText (recordFedBy);
+    addAndMakeVisible (recordFedBy);
+    setupSmallText (recordStatus);
     addAndMakeVisible (recordStatus);
 
     refreshControls();
@@ -663,11 +814,24 @@ MonitorPanel::MonitorPanel (Mixer& m) : mixer (m)
 void MonitorPanel::refreshControls()
 {
     volume.setValue (mixer.monitorDb.load(), juce::dontSendNotification);
-    volumeValue.setText (dbText (volume.getValue()) + " dB", juce::dontSendNotification);
+    volumeValue.setText (volume.getTextFromValue (volume.getValue()), juce::dontSendNotification);
     muteButton.setToggleState (mixer.monitorMute.load(), juce::dontSendNotification);
     dimButton.setToggleState (mixer.dim.load(), juce::dontSendNotification);
     monoButton.setToggleState (mixer.mono.load(), juce::dontSendNotification);
     printFx.setToggleState (mixer.printFx.load(), juce::dontSendNotification);
+    refreshSlots();
+}
+
+void MonitorPanel::refreshSlots()
+{
+    monitorSlots.refresh();
+    recordSlots.refresh();
+}
+
+void MonitorPanel::setRecordFedBy (const juce::String& text)
+{
+    if (recordFedBy.getText() != text)
+        recordFedBy.setText (text, juce::dontSendNotification);
 }
 
 void MonitorPanel::tickMeters()
@@ -680,49 +844,58 @@ void MonitorPanel::tickMeters()
 
 void MonitorPanel::paint (juce::Graphics& g)
 {
-    auto r = getLocalBounds().toFloat().reduced (2.0f, 0.0f);
-    g.setColour (colours::strip.darker (0.15f));
-    g.fillRoundedRectangle (r, 4.0f);
-    g.setColour (colours::stripEdge);
-    g.drawRoundedRectangle (r, 4.0f, 1.0f);
-    g.drawHorizontalLine (outputLabel.getY() - 8, r.getX() + 8.0f, r.getRight() - 8.0f);
-    g.drawHorizontalLine (recordLabel.getY() - 8, r.getX() + 8.0f, r.getRight() - 8.0f);
-
+    drawPanel (g, getLocalBounds().toFloat().reduced (2.0f, 0.0f), colours::strip.darker (0.18f));
+    drawSectionLabel (g, monitorInsertsLabel, "MONITOR INSERTS");
+    drawSectionLabel (g, recordInsertsLabel, "RECORD INSERTS");
 }
 
 void MonitorPanel::resized()
 {
-    auto r = getLocalBounds().reduced (10, 6);
-    r.removeFromTop (2);
+    auto r = getLocalBounds().reduced (10, 0);
+    r.removeFromTop (7);
     title.setBounds (r.removeFromTop (24));
-    r.removeFromTop (10);
+    r.removeFromTop (8);
 
-    auto top = r.removeFromTop (196);
+    // Monitor
+    auto top = r.removeFromTop (178);
     mainMeter.setBounds (top.removeFromRight (16));
     top.removeFromRight (8);
-    volume.setBounds (top.removeFromTop (130).reduced (8));
+    volume.setBounds (top.removeFromTop (118).reduced (10, 2));
     volumeValue.setBounds (top.removeFromTop (20));
-    top.removeFromTop (8);
+    top.removeFromTop (6);
     auto buttons = top.removeFromTop (26);
     const int bw = buttons.getWidth() / 3;
     muteButton.setBounds (buttons.removeFromLeft (bw).reduced (2, 0));
     dimButton.setBounds (buttons.removeFromLeft (bw).reduced (2, 0));
     monoButton.setBounds (buttons.reduced (2, 0));
 
-    r.removeFromTop (18);
-    outputLabel.setBounds (r.removeFromTop (16));
-    outputBox.setBounds (r.removeFromTop (26));
+    r.removeFromTop (6);
+    monitorInsertsLabel = r.removeFromTop (16);
+    monitorSlots.setBounds (r.removeFromTop (monitorSlots.preferredHeight()));
+    r.removeFromTop (4);
+    auto out = r.removeFromTop (26);
+    outputLabel.setBounds (out.removeFromLeft (60));
+    outputBox.setBounds (out);
 
-    r.removeFromTop (18);
-    recordLabel.setBounds (r.removeFromTop (16));
-    auto rec = r.removeFromTop (118);
-    recordMeter.setBounds (rec.removeFromRight (16).withTrimmedBottom (34));
+    // Record bus
+    r.removeFromTop (14);
+    recordTitle.setBounds (r.removeFromTop (24));
+    r.removeFromTop (6);
+    auto rec = r;
+    recordMeter.setBounds (rec.removeFromRight (16).withHeight (16 + recordSlots.preferredHeight() + 30));
     rec.removeFromRight (8);
-    recordBox.setBounds (rec.removeFromTop (26));
-    rec.removeFromTop (6);
-    printFx.setBounds (rec.removeFromTop (22).removeFromLeft (90));
+    recordInsertsLabel = rec.removeFromTop (16);
+    recordSlots.setBounds (rec.removeFromTop (recordSlots.preferredHeight()));
     rec.removeFromTop (4);
-    recordStatus.setBounds (rec);
+    printFx.setBounds (rec.removeFromTop (24).removeFromLeft (92));
+    r.removeFromTop (rec.getY() - r.getY());
+    r.removeFromTop (6);
+    auto to = r.removeFromTop (26);
+    recordLabel.setBounds (to.removeFromLeft (60));
+    recordBox.setBounds (to);
+    r.removeFromTop (6);
+    recordFedBy.setBounds (r.removeFromTop (44));
+    recordStatus.setBounds (r.removeFromTop (44));
 }
 
 } // namespace ui

@@ -112,13 +112,15 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
 
     for (int k = 0; k < Mixer::numAux; ++k)
     {
-        auxStrips[(size_t) k] = std::make_unique<ui::AuxStrip> (mixer.getAux (k), *this);
-        auxStrips[(size_t) k]->onChanged = [this] { markDirty(); };
+        auxStrips[(size_t) k] = std::make_unique<ui::AuxStrip> (k, mixer.getAux (k), *this);
+        auxStrips[(size_t) k]->onChanged = [this] { markDirty(); updateRouting(); };
         wireChain (*mixer.getAux (k).chain);
         addAndMakeVisible (*auxStrips[(size_t) k]);
     }
 
-    monitor.onChanged = [this] { markDirty(); };
+    wireChain (mixer.getMonitorChain());
+    wireChain (mixer.getRecordChain());
+    monitor.onChanged = [this] { markDirty(); updateRouting(); };
     monitor.outputBox.onChange = [this] {
         const int id = monitor.outputBox.getSelectedId();
         if (id == 1)
@@ -165,7 +167,7 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
     applyEngineConfig();
     dirty = false;
 
-    setSize (preferredWidth(), 790);
+    setSize (preferredWidth(), 840);
     startTimerHz (30);
 }
 
@@ -197,7 +199,7 @@ void MainComponent::paint (juce::Graphics& g)
 int MainComponent::preferredWidth() const
 {
     const int channelsWidth = juce::jmax (2, (int) strips.size()) * ui::ChannelStrip::width + addColumnWidth;
-    const int want = 16 + channelsWidth + 10 + Mixer::numAux * ui::ChannelStrip::width + 6 + ui::MonitorPanel::width;
+    const int want = 16 + channelsWidth + 10 + Mixer::numAux * ui::AuxStrip::width + 6 + ui::MonitorPanel::width;
     const auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay();
     const int maxW = display != nullptr ? display->userArea.getWidth() - 40 : 1600;
     return juce::jlimit (900, juce::jmax (900, maxW), want);
@@ -220,7 +222,7 @@ void MainComponent::resized()
     monitor.setBounds (r.removeFromRight (ui::MonitorPanel::width));
     r.removeFromRight (6);
     for (int k = Mixer::numAux - 1; k >= 0; --k)
-        auxStrips[(size_t) k]->setBounds (r.removeFromRight (ui::ChannelStrip::width).withTrimmedBottom (10));
+        auxStrips[(size_t) k]->setBounds (r.removeFromRight (ui::AuxStrip::width).withTrimmedBottom (10));
     r.removeFromRight (10);
     channelView.setBounds (r);
 
@@ -275,11 +277,11 @@ void MainComponent::refreshEngineInfo()
 
     juce::String rec;
     if (mixer.recordUid.empty())
-        rec = "Pick a loopback device (e.g. Serato Virtual Audio), then choose it as the input in Audition, OBS...";
+        rec = "Choose a loopback device (e.g. Serato Virtual Audio), then pick it as the input in Audition, OBS...";
     else if (engine->isRecording())
-        rec = "Sending the record bus. Rec-enabled channels go here, pre-fader.";
+        rec = "Live: pick this device as the input in your recording app.";
     else
-        rec = power ? "Record device not available." : "Turn Power on to send the record bus.";
+        rec = power ? "Not sending: see the status line at the top." : "Turn Power on to send the record bus.";
     monitor.recordStatus.setText (rec, juce::dontSendNotification);
 
     refreshDevices();
@@ -357,6 +359,8 @@ void MainComponent::rebuildStrips()
         live.insert (mixer.getChannel (i).chain.get());
     for (int k = 0; k < Mixer::numAux; ++k)
         live.insert (mixer.getAux (k).chain.get());
+    live.insert (&mixer.getMonitorChain());
+    live.insert (&mixer.getRecordChain());
     for (auto it = editorWindows.begin(); it != editorWindows.end();)
         it = live.count (it->first.first) == 0 ? editorWindows.erase (it) : std::next (it);
 
@@ -367,7 +371,8 @@ void MainComponent::rebuildStrips()
         auto strip = std::make_unique<ui::ChannelStrip> (ch, *this);
         const int uid = ch.uid;
         strip->onNameClicked = [this, uid] { showChannelMenu (uid); };
-        strip->onChanged = [this] { markDirty(); };
+        strip->onChanged = [this] { markDirty(); updateRouting(); };
+        strip->setSubtitle (subtitleFor (ch));
         wireChain (*ch.chain);
         channelArea.addAndMakeVisible (*strip);
         strips.push_back (std::move (strip));
@@ -377,6 +382,7 @@ void MainComponent::rebuildStrips()
         setSize (preferredWidth(), getHeight());
     resized();
     refreshEngineInfo();
+    updateRouting();
 }
 
 juce::String MainComponent::defaultInputName (int channel, bool stereo) const
@@ -609,12 +615,7 @@ void MainComponent::slotClicked (PluginChain& chain, int slot, juce::Component& 
             if (safe == nullptr || result == 0)
                 return;
             // The chain may have gone with its channel while the menu was open
-            bool exists = false;
-            for (int i = 0; i < safe->mixer.getNumChannels(); ++i)
-                exists = exists || safe->mixer.getChannel (i).chain.get() == chainPtr;
-            for (int k = 0; k < Mixer::numAux; ++k)
-                exists = exists || safe->mixer.getAux (k).chain.get() == chainPtr;
-            if (! exists)
+            if (! safe->chainExists (chainPtr))
                 return;
 
             if (result == 1)
@@ -654,10 +655,12 @@ void MainComponent::openEditor (PluginChain& chain, int slot, const juce::String
     if (editor == nullptr)
         editor = new juce::GenericAudioProcessorEditor (*plugin);
 
-    const juce::String where = slot == 0 && chain.getNumSlots() == Mixer::channelSlots ? "Preamp" : "Insert " + juce::String (chain.getNumSlots() == Mixer::channelSlots ? slot : slot + 1);
+    const bool hasPreamp = chain.getNumSlots() == Mixer::channelSlots;
+    const juce::String where = hasPreamp && slot == 0 ? juce::String ("Preamp")
+                                                      : "Insert " + juce::String (hasPreamp ? slot : slot + 1);
     juce::Component::SafePointer<MainComponent> safe (this);
     auto* chainPtr = &chain;
-    editorWindows[key] = std::make_unique<ToolWindow> (owner + " \xc2\xb7 " + where + ": " + plugin->getName(), editor,
+    editorWindows[key] = std::make_unique<ToolWindow> (owner + juce::String::fromUTF8 (" \xc2\xb7 ") + where + ": " + plugin->getName(), editor,
                                                        editor->isResizable(),
                                                        [safe, chainPtr, slot] { if (safe != nullptr) safe->closeEditor (chainPtr, slot); });
 }
@@ -684,6 +687,67 @@ void MainComponent::refreshAllSlots()
         s->refreshSlots();
     for (auto& a : auxStrips)
         a->refreshSlots();
+    monitor.refreshSlots();
+}
+
+bool MainComponent::chainExists (PluginChain* chain)
+{
+    for (int i = 0; i < mixer.getNumChannels(); ++i)
+        if (mixer.getChannel (i).chain.get() == chain)
+            return true;
+    for (int k = 0; k < Mixer::numAux; ++k)
+        if (mixer.getAux (k).chain.get() == chain)
+            return true;
+    return chain == &mixer.getMonitorChain() || chain == &mixer.getRecordChain();
+}
+
+juce::String MainComponent::subtitleFor (const Mixer::Channel& ch)
+{
+    switch (ch.source.kind)
+    {
+        case sysaudio::SourceKind::app: return "App";
+        case sysaudio::SourceKind::otherApps: return "Everything else";
+        case sysaudio::SourceKind::input:
+        {
+            const auto d = engine->deviceInfo (ch.source.deviceUid);
+            if (d.name.empty())
+                return "Input (not connected)";
+            return (d.isVirtual ? juce::String::fromUTF8 ("Virtual \xc2\xb7 ") : juce::String()) + utf8 (d.name);
+        }
+    }
+    return {};
+}
+
+void MainComponent::updateRouting()
+{
+    auto list = [] (const juce::StringArray& names, const juce::String& none) {
+        if (names.isEmpty())
+            return none;
+        return names.joinIntoString (", ");
+    };
+
+    for (int k = 0; k < Mixer::numAux; ++k)
+    {
+        juce::StringArray names;
+        for (int i = 0; i < mixer.getNumChannels(); ++i)
+        {
+            const auto& ch = mixer.getChannel (i);
+            if (ch.sendDb[k].load() > Mixer::minDb && ! ch.mute.load())
+                names.add (ch.name);
+        }
+        auxStrips[(size_t) k]->setFedBy (list (names, "Nothing yet. Turn up A" + juce::String (k + 1) + " on a channel to send it here."));
+    }
+
+    juce::StringArray recNames;
+    for (int i = 0; i < mixer.getNumChannels(); ++i)
+        if (mixer.getChannel (i).rec.load())
+            recNames.add (mixer.getChannel (i).name);
+    if (mixer.printFx.load())
+        for (int k = 0; k < Mixer::numAux; ++k)
+            if (mixer.getAux (k).rec.load() && mixer.getAux (k).faderDb.load() > Mixer::minDb)
+                recNames.add (mixer.getAux (k).name);
+    monitor.setRecordFedBy ("On it: " + list (recNames, "nothing (turn on REC on a channel)")
+                            + (mixer.printFx.load() ? " (with effects)" : " (dry)"));
 }
 
 void MainComponent::showScanner()

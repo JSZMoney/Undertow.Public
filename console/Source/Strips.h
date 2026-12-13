@@ -1,6 +1,7 @@
 #pragma once
 
-// Console-style widgets: look and feel, meters, insert slots, channel/aux strips, monitor panel.
+// Console-style widgets: look and feel, meters, insert slots, send rows, channel/aux strips,
+// monitor panel.
 
 #include <JuceHeader.h>
 #include "Mixer.h"
@@ -20,6 +21,7 @@ const juce::Colour solo { 0xffe2c044 };
 const juce::Colour mute { 0xffd9534f };
 const juce::Colour rec { 0xffe0663d };
 const juce::Colour bypass { 0xffc9853a };
+juce::Colour aux (int index); // each aux bus has its own colour, used wherever it's referenced
 } // namespace colours
 
 juce::String utf8 (const std::string&);
@@ -61,7 +63,7 @@ struct SlotHost
 class InsertSlot final : public juce::Component, public juce::SettableTooltipClient
 {
 public:
-    InsertSlot (SlotHost&, PluginChain&, int slot, bool preamp, juce::String owner);
+    InsertSlot (SlotHost&, PluginChain&, int slot, juce::String tag, bool preamp, juce::String owner);
     void paint (juce::Graphics&) override;
     void mouseUp (const juce::MouseEvent&) override;
     void refresh() { repaint(); }
@@ -70,15 +72,43 @@ private:
     SlotHost& host;
     PluginChain& chain;
     const int slot;
+    const juce::String tag;
     const bool preamp;
     const juce::String owner;
 };
 
-// A small knob with a caption under it and a value popup.
+// A column of insert slots: "PRE", "1", "2"...
+class SlotList final : public juce::Component
+{
+public:
+    SlotList (SlotHost&, PluginChain&, bool firstIsPreamp, const juce::String& owner);
+    void resized() override;
+    void refresh();
+    int preferredHeight() const;
+
+private:
+    std::vector<std::unique_ptr<InsertSlot>> slots;
+    bool hasPreamp;
+};
+
+// One send: a coloured tag and a level bar.
+class SendRow final : public juce::Component
+{
+public:
+    explicit SendRow (int auxIndex);
+    juce::Slider slider;
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+private:
+    const int auxIndex;
+};
+
+// A small knob with a caption under it.
 class Knob final : public juce::Component
 {
 public:
-    Knob (const juce::String& caption);
+    explicit Knob (const juce::String& caption);
     juce::Slider slider;
     void resized() override;
 
@@ -89,6 +119,13 @@ private:
 void setupFader (juce::Slider&);
 void setupToggle (juce::TextButton&, juce::Colour onColour);
 
+// Layout shared by channel and aux strips, so their sections and faders line up.
+namespace layout
+{
+constexpr int headerHeight = 50;  // name + subtitle
+constexpr int faderTop = 432;     // where the fader starts (from the strip's top)
+} // namespace layout
+
 //==============================================================================
 class ChannelStrip final : public juce::Component
 {
@@ -98,74 +135,88 @@ public:
     void resized() override;
 
     void refreshSlots();
-    void refreshControls();               // from the model (after a session load etc.)
+    void refreshControls(); // from the model (after a session load etc.)
     void setState (sysaudio::SourceState, const juce::String& detail);
+    void setSubtitle (const juce::String&);
     void tickMeters();
 
     Mixer::Channel& channel;
     std::function<void()> onNameClicked;
     std::function<void()> onChanged; // any control moved (to mark the session dirty)
 
-    static constexpr int width = 98;
+    static constexpr int width = 132;
 
 private:
     juce::TextButton nameButton;
-    std::vector<std::unique_ptr<InsertSlot>> slots;
-    Knob send1 { "AUX 1" }, send2 { "AUX 2" }, pan { "PAN" };
+    juce::Label subtitle;
+    SlotList slots;
+    std::array<std::unique_ptr<SendRow>, Mixer::numAux> sends;
+    Knob pan { "PAN" };
     juce::TextButton solo { "S" }, mute { "M" }, rec { "REC" };
     juce::Slider fader;
     LevelMeter meter;
     juce::Label faderValue;
     sysaudio::SourceState state = sysaudio::SourceState::off;
+    juce::Rectangle<int> insertsLabel, sendsLabel, outputLabel;
 };
 
 class AuxStrip final : public juce::Component
 {
 public:
-    AuxStrip (Mixer::Aux&, SlotHost&);
+    AuxStrip (int index, Mixer::Aux&, SlotHost&);
     void paint (juce::Graphics&) override;
     void resized() override;
     void refreshSlots();
     void refreshControls();
+    void setFedBy (const juce::String&);
     void tickMeters();
 
     Mixer::Aux& aux;
     std::function<void()> onChanged;
 
+    static constexpr int width = 120;
+
 private:
-    juce::Label nameLabel;
-    std::vector<std::unique_ptr<InsertSlot>> slots;
-    juce::TextButton mute { "M" };
+    const int index;
+    juce::Label nameLabel, subtitle, fedBy;
+    SlotList slots;
+    juce::TextButton prePost, rec { "REC" }, mute { "M" };
     juce::Slider fader;
     LevelMeter meter;
     juce::Label faderValue;
+    juce::Rectangle<int> insertsLabel, fedLabel, outputLabel;
 };
 
 //==============================================================================
 class MonitorPanel final : public juce::Component
 {
 public:
-    explicit MonitorPanel (Mixer&);
+    MonitorPanel (Mixer&, SlotHost&);
     void paint (juce::Graphics&) override;
     void resized() override;
     void refreshControls();
+    void refreshSlots();
+    void setRecordFedBy (const juce::String&);
     void tickMeters();
 
     juce::ComboBox outputBox, recordBox;
     juce::Label recordStatus;
     std::function<void()> onChanged;
 
-    static constexpr int width = 250;
+    static constexpr int width = 270;
 
 private:
     Mixer& mixer;
-    juce::Label title { {}, "MONITOR" };
+    juce::Label title { {}, "MONITOR" }, recordTitle { {}, "RECORD BUS" };
     juce::Slider volume;
     juce::Label volumeValue;
     juce::TextButton muteButton { "MUTE" }, dimButton { "DIM" }, monoButton { "MONO" };
     LevelMeter mainMeter, recordMeter;
-    juce::Label outputLabel { {}, "Monitor out" }, recordLabel { {}, "Record bus out" };
+    SlotList monitorSlots, recordSlots;
+    juce::Label outputLabel { {}, "Plays on" }, recordLabel { {}, "Sends to" };
     juce::TextButton printFx { "PRINT FX" };
+    juce::Label recordFedBy;
+    juce::Rectangle<int> monitorInsertsLabel, recordInsertsLabel;
 };
 
 } // namespace ui

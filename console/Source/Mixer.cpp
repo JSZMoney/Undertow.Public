@@ -98,6 +98,8 @@ Mixer::Mixer()
         aux[(size_t) i] = std::make_unique<Aux> (formatManager);
         aux[(size_t) i]->name = "AUX " + juce::String (i + 1);
     }
+    monitorChain = std::make_unique<PluginChain> (formatManager, busSlots);
+    recordChain = std::make_unique<PluginChain> (formatManager, busSlots);
 
     mainL.assign ((size_t) sysaudio::maxBlock, 0.0f);
     mainR.assign ((size_t) sysaudio::maxBlock, 0.0f);
@@ -230,8 +232,10 @@ void Mixer::prepare (double newSampleRate, int maxBlockSize)
     for (auto& a : aux)
     {
         a->chain->prepare (sampleRate, blockSize);
-        a->gain = 0.0f;
+        a->gain = a->gainRec = 0.0f;
     }
+    monitorChain->prepare (sampleRate, blockSize);
+    recordChain->prepare (sampleRate, blockSize);
     gainMain = 0.0f;
 }
 
@@ -296,21 +300,32 @@ void Mixer::render (const sysaudio::Block& block) noexcept
         Ramp gl (c.gainL, on ? fader * panL : 0.0f, n);
         Ramp gr (c.gainR, on ? fader * panR : 0.0f, n);
         Ramp grec (c.gainRec, c.rec.load (std::memory_order_relaxed) ? 1.0f : 0.0f, n);
-        Ramp g0 (c.gainSend[0], on ? fader * dbToGain (c.sendDb[0].load (std::memory_order_relaxed)) : 0.0f, n);
-        Ramp g1 (c.gainSend[1], on ? fader * dbToGain (c.sendDb[1].load (std::memory_order_relaxed)) : 0.0f, n);
+
+        // Sends (before the fader is applied, so pre-fader buses can skip it)
+        for (int k = 0; k < numAux; ++k)
+        {
+            auto& a = *aux[(size_t) k];
+            const float level = dbToGain (c.sendDb[k].load (std::memory_order_relaxed));
+            const float target = on ? level * (a.preFader.load (std::memory_order_relaxed) ? 1.0f : fader) : 0.0f;
+            if (target == 0.0f && c.gainSend[k] == 0.0f)
+                continue;
+            Ramp gs (c.gainSend[k], target, n);
+            float* al = a.l.data();
+            float* ar = a.r.data();
+            for (int i = 0; i < n; ++i)
+            {
+                const float v = gs.next();
+                al[i] += l[i] * v;
+                ar[i] += r[i] * v;
+            }
+        }
 
         const float* rl = print ? l : c.dryL.data();
         const float* rr = print ? r : c.dryR.data();
-        auto& a0 = *aux[0];
-        auto& a1 = *aux[1];
 
         for (int i = 0; i < n; ++i)
         {
-            const float s0 = g0.next(), s1 = g1.next(), sr = grec.next();
-            a0.l[(size_t) i] += l[i] * s0;
-            a0.r[(size_t) i] += r[i] * s0;
-            a1.l[(size_t) i] += l[i] * s1;
-            a1.r[(size_t) i] += r[i] * s1;
+            const float sr = grec.next();
             recL[(size_t) i] += rl[i] * sr;
             recR[(size_t) i] += rr[i] * sr;
 
@@ -329,23 +344,22 @@ void Mixer::render (const sysaudio::Block& block) noexcept
         a.chain->process (a.l.data(), a.r.data(), n);
         const float target = a.mute.load (std::memory_order_relaxed) ? 0.0f : dbToGain (a.faderDb.load (std::memory_order_relaxed));
         Ramp g (a.gain, target, n);
+        Ramp gr (a.gainRec, print && a.rec.load (std::memory_order_relaxed) ? 1.0f : 0.0f, n);
         for (int i = 0; i < n; ++i)
         {
-            const float v = g.next();
+            const float v = g.next(), vr = gr.next();
             a.l[(size_t) i] *= v;
             a.r[(size_t) i] *= v;
             mainL[(size_t) i] += a.l[(size_t) i];
             mainR[(size_t) i] += a.r[(size_t) i];
-            if (print)
-            {
-                recL[(size_t) i] += a.l[(size_t) i];
-                recR[(size_t) i] += a.r[(size_t) i];
-            }
+            recL[(size_t) i] += a.l[(size_t) i] * vr;
+            recR[(size_t) i] += a.r[(size_t) i] * vr;
         }
         a.meter.push (a.l.data(), a.r.data(), n);
     }
 
-    // Monitor
+    // Monitor (inserts first, then volume)
+    monitorChain->process (mainL.data(), mainR.data(), n);
     float monitor = monitorMute.load (std::memory_order_relaxed) ? 0.0f : dbToGain (monitorDb.load (std::memory_order_relaxed));
     if (dim.load (std::memory_order_relaxed))
         monitor *= dbToGain (dimDb);
@@ -363,6 +377,7 @@ void Mixer::render (const sysaudio::Block& block) noexcept
     mainMeter.push (block.mainL, block.mainR, n);
 
     // Record bus
+    recordChain->process (recL.data(), recR.data(), n);
     for (int i = 0; i < n; ++i)
     {
         recL[(size_t) i] = safe (recL[(size_t) i]);
@@ -416,8 +431,12 @@ std::unique_ptr<juce::XmlElement> Mixer::saveState() const
         e->setAttribute ("index", k);
         e->setAttribute ("faderDb", (double) a.faderDb.load());
         e->setAttribute ("mute", a.mute.load());
+        e->setAttribute ("pre", a.preFader.load());
+        e->setAttribute ("rec", a.rec.load());
         e->addChildElement (a.chain->saveState ("CHAIN").release());
     }
+    xml->addChildElement (monitorChain->saveState ("MONITORCHAIN").release());
+    xml->addChildElement (recordChain->saveState ("RECORDCHAIN").release());
     return xml;
 }
 
@@ -471,10 +490,18 @@ void Mixer::restoreState (const juce::XmlElement& xml)
         auto& a = *aux[(size_t) k];
         a.faderDb = e != nullptr ? (float) e->getDoubleAttribute ("faderDb", 0.0) : 0.0f;
         a.mute = e != nullptr && e->getBoolAttribute ("mute", false);
+        a.preFader = e != nullptr && e->getBoolAttribute ("pre", false);
+        a.rec = e == nullptr || e->getBoolAttribute ("rec", true);
         const juce::XmlElement empty ("CHAIN");
         const auto* chain = e != nullptr ? e->getChildByName ("CHAIN") : nullptr;
         a.chain->restoreState (chain != nullptr ? *chain : empty);
     }
+
+    const juce::XmlElement emptyChain ("CHAIN");
+    const auto* mon = xml.getChildByName ("MONITORCHAIN");
+    const auto* rec = xml.getChildByName ("RECORDCHAIN");
+    monitorChain->restoreState (mon != nullptr ? *mon : emptyChain);
+    recordChain->restoreState (rec != nullptr ? *rec : emptyChain);
 
     onStructureChanged = std::move (handler);
     structureChanged();
