@@ -421,6 +421,31 @@ void UndertowView::timerCallback()
 }
 
 //==============================================================================
+// Undertow's mark (same family as Undertow Rack's icon): a quick wave (the note) over a slower,
+// deeper wave beneath it (the sub an octave down), on a dark blue-green tile.
+static void drawLogo (juce::Graphics& g, juce::Rectangle<float> r)
+{
+    const float rad = r.getWidth() * 0.225f;
+    g.setGradientFill (juce::ColourGradient (juce::Colour (0xff18343e), r.getX(), r.getY(), juce::Colour (0xff091216), r.getX(), r.getBottom(), false));
+    g.fillRoundedRectangle (r, rad);
+    const juce::Colour teal (0xff3fb8af);
+    auto wave = [&] (float cy, float amp, float cycles, float width, float alpha)
+    {
+        juce::Path p;
+        const float x0 = r.getX() + r.getWidth() * 0.16f, w = r.getWidth() * 0.68f;
+        for (int i = 0; i <= 64; ++i)
+        {
+            const float t = (float) i / 64.0f;
+            const float x = x0 + w * t, y = r.getY() + r.getHeight() * (cy + amp * std::sin (juce::MathConstants<float>::twoPi * cycles * t));
+            if (i == 0) p.startNewSubPath (x, y); else p.lineTo (x, y);
+        }
+        g.setColour (teal.withAlpha (alpha));
+        g.strokePath (p, juce::PathStrokeType (r.getWidth() * width, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    };
+    wave (0.36f, 0.045f, 2.5f, 0.045f, 0.5f);
+    wave (0.62f, 0.12f, 1.25f, 0.09f, 1.0f);
+}
+
 static void drawPanel (juce::Graphics& g, juce::Rectangle<int> r, const juce::String& title, juce::Colour accent)
 {
     const auto rf = r.toFloat();
@@ -512,7 +537,10 @@ void UndertowView::paint (juce::Graphics& g)
         auto wm = juce::Rectangle<int> (subPanel.getX(), scope.getBottom() + 8, subPanel.getWidth(), subPanel.getBottom() - scope.getBottom() - 12);
         g.setColour (Colours::text);
         g.setFont (juce::FontOptions (19.0f, juce::Font::bold));
-        g.drawText ("UNDERTOW", wm.removeFromTop (wm.getHeight() / 2 + 4), juce::Justification::centredBottom);
+        auto nameRow = wm.removeFromTop (wm.getHeight() / 2 + 4);
+        g.drawText ("UNDERTOW", nameRow, juce::Justification::centredBottom);
+        const float nameW = juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), "UNDERTOW");
+        drawLogo (g, juce::Rectangle<float> (26.0f, 26.0f).withPosition ((float) nameRow.getCentreX() - nameW * 0.5f - 34.0f, (float) nameRow.getBottom() - 24.0f));
         g.setColour (Colours::dim);
         g.setFont (juce::FontOptions (11.5f));
         g.drawText ("subharmonic synthesizer", wm, juce::Justification::centredTop);

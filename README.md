@@ -1,7 +1,7 @@
 # Undertow
 
-A subharmonic synthesizer plugin (AU / VST3) modelled on the dbx 120XP / bx_subsynth, with a
-touch of Epicenter. It adds new bass an octave below what you feed it.
+A subharmonic synthesizer plugin (AU / VST3) modelled on the dbx 120XP / bx_subsynth, tuned for
+808s, kicks, house and EDM bass. It adds a clean sine an octave below the bass note.
 
 ![Undertow](docs/undertow_ui.png)
 
@@ -28,14 +28,18 @@ To uninstall, delete `Undertow.vst3` and `Undertow.component` from `~/Library/Au
 4. Set the overall amount with **Subharmonics**, then blend with **Mix**.
 5. Check on headphones or a sub. 24–36 Hz is inaudible on laptop speakers.
 
+It works on notes from about 48 to 160 Hz. Very deep 808s (below ~46 Hz) get no sub, because an
+octave lower would be under 23 Hz, below hearing. On finished songs, the limiter makes room for
+the sub by turning the whole song down a little.
+
 ## Controls
 
 | | |
 |---|---|
 | **Subharmonics** | Overall sub level (50% = default, 100% = +12 dB). |
-| **24-36 / 36-56 / 56-80 Hz** | Sub level for notes at 48–72 / 72–112 / 112–160 Hz. |
+| **24-36 / 36-56 / 56-80 Hz** | Level of the part of the sub that lands in each range (from notes at 48–72 / 72–112 / 112–160 Hz). |
 | **Trim** (small knob) | Boosts what a band listens to. Use it if a quiet source doesn't trigger. |
-| **Solo** | Hear only that band's sub. This mutes the original and ignores Mix. |
+| **Solo** | Hear only that slice of the sub. This mutes the original and ignores Mix. |
 | **Synthesis Input** | *Mid*: subs made from the center and kept mono (recommended). *Stereo*: per side. |
 | **Gain In / Gain Out / Mix** | Input level, output level, dry/wet. |
 | **Mono Maker / Stereo Width** | Make everything below a frequency mono; widen or narrow the stereo image. |

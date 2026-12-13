@@ -29,6 +29,7 @@ juce_add_plugin(Undertow
     PLUGIN_CODE Usub
     PRODUCT_NAME "Undertow"
     BUNDLE_ID com.undertowaudio.undertow
+    ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Resources/icon.png"
     FORMATS VST3 AU Standalone          # AU is only built on macOS
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
