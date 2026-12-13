@@ -1,47 +1,37 @@
 #pragma once
 
 #include <JuceHeader.h>
-#include "SystemAudio.h"
 
-// Three plug-in slots in series plus a master volume.
-// Everything except render() runs on the message thread. render() runs on the audio thread:
-// it only try-locks, so if a slot is being swapped it lets that block pass through dry.
-class Rack final : public sysaudio::RenderCallback
+// A row of plug-in slots run in series on a stereo signal (a channel strip's preamp slot and
+// inserts, or an aux bus's inserts).
+// Everything except process() runs on the message thread. process() runs on the audio thread:
+// it only try-locks, so if a slot is being swapped it lets that block pass through.
+class PluginChain
 {
 public:
-    static constexpr int numSlots = 3;
+    PluginChain (juce::AudioPluginFormatManager&, int numSlots);
+    ~PluginChain();
 
-    Rack();
-    ~Rack() override;
+    int getNumSlots() const { return (int) slots.size(); }
 
-    juce::AudioPluginFormatManager formatManager;
-    juce::KnownPluginList knownPlugins;
+    void prepare (double sampleRate, int maxBlockSize);   // audio stopped, or chain not in use
+    void process (float* left, float* right, int numFrames) noexcept;
 
-    // RenderCallback
-    void prepare (double sampleRate, int maxBlockSize) override;
-    void render (float* left, float* right, int numFrames) noexcept override;
-    void released() override;
-
-    // Slots
     using LoadCallback = std::function<void (const juce::String& error)>;
     void loadPlugin (int slot, const juce::PluginDescription&, LoadCallback onDone = {},
                      const juce::MemoryBlock* state = nullptr);
     void removePlugin (int slot);
     juce::AudioPluginInstance* getPlugin (int slot) const;
     bool isLoading (int slot) const;
-    juce::String getLoadingName (int slot) const;
+    juce::String getSlotName (int slot) const; // plug-in name, also while loading
     void setBypassed (int slot, bool);
     bool isBypassed (int slot) const;
-
-    void setMasterGainDb (float db);
-    float getMasterGainDb() const { return masterDb; }
-    static constexpr float minGainDb = -60.0f; // at the minimum the output is silent
 
     // Called just before a slot's plug-in is replaced or removed (close its window here),
     // and after any change.
     std::function<void (int slot)> onSlotAboutToChange, onSlotChanged;
 
-    std::unique_ptr<juce::XmlElement> saveState() const;
+    std::unique_ptr<juce::XmlElement> saveState (const juce::String& tag) const;
     void restoreState (const juce::XmlElement&);
 
 private:
@@ -60,17 +50,13 @@ private:
     void configure (juce::AudioPluginInstance&, juce::AudioBuffer<float>& scratch, int& ins, int& outs) const;
     void changed (int slot);
 
-    std::array<Slot, numSlots> slots;
+    juce::AudioPluginFormatManager& formatManager;
+    std::vector<std::unique_ptr<Slot>> slots;
     juce::SpinLock lock;
     juce::MidiBuffer midi;
-
     double sampleRate = 48000.0;
     int blockSize = 512;
 
-    std::atomic<float> targetGain { 1.0f };
-    float masterDb = 0.0f;
-    juce::SmoothedValue<float> gain { 1.0f };
-
-    JUCE_DECLARE_WEAK_REFERENCEABLE (Rack)
-    JUCE_DECLARE_NON_COPYABLE (Rack)
+    JUCE_DECLARE_WEAK_REFERENCEABLE (PluginChain)
+    JUCE_DECLARE_NON_COPYABLE (PluginChain)
 };

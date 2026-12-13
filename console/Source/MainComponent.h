@@ -1,13 +1,14 @@
 #pragma once
 
 #include <JuceHeader.h>
-#include "Rack.h"
+#include "Mixer.h"
+#include "Strips.h"
 #include "SystemAudio.h"
 
 class MainComponent final : public juce::Component,
+                            public ui::SlotHost,
                             private juce::Timer,
-                            private juce::ChangeListener,
-                            private juce::ListBoxModel
+                            private juce::ChangeListener
 {
 public:
     explicit MainComponent (juce::PropertiesFile& settings);
@@ -19,67 +20,76 @@ public:
     void saveSettings();
 
 private:
-    struct SlotRow
-    {
-        juce::Label number;
-        juce::TextButton choose, edit { "Edit" }, bypass { "Bypass" };
-    };
+    // Engine
+    void applyEngineConfig();
+    void refreshEngineInfo();
+    void refreshDevices();
+    void setPower (bool);
 
-    // UI actions
-    void updateSourceView();
-    void setPower (bool on);
-    void applyConfig();
-    void refreshFromEngine();
-    void refreshOutputs();
-    void refreshApps();
-    void refreshSlot (int slot);
-    void showSlotMenu (int slot);
-    void openEditor (int slot);
-    void closeEditor (int slot);
+    // Channels
+    void rebuildStrips();
+    void wireChain (PluginChain&);
+    void showAddMenu();
+    void showChannelMenu (int uid);
+    juce::String defaultInputName (int channel, bool stereo) const;
+    int preferredWidth() const;
+
+    // Plug-ins
+    void slotClicked (PluginChain&, int slot, juce::Component& target, const juce::String& owner, bool menu) override;
+    void openEditor (PluginChain&, int slot, const juce::String& owner);
+    void closeEditor (PluginChain*, int slot);
+    void closeEditorsFor (PluginChain*);
+    void closeAllEditors();
     void showScanner();
-    void markDirty() { dirty = true; }
+    void refreshAllSlots();
 
-    // Timer / ChangeListener / ListBoxModel
+    // Sessions
+    juce::File sessionsFolder() const;
+    void showSessionMenu();
+    void loadSession (const juce::File&);
+    void saveSessionAs (const juce::String& name);
+    void newSession();
+    void createDefaultSession();
+    void migrateOldSettings();
+    void askForText (const juce::String& title, const juce::String& message, const juce::String& initial,
+                     std::function<void (const juce::String&)> onOk);
+    void updateSessionButton();
+
+    void markDirty() { dirty = true; }
     void timerCallback() override;
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
-    int getNumRows() override;
-    void paintListBoxItem (int row, juce::Graphics&, int width, int height, bool selected) override;
-    void listBoxItemClicked (int row, const juce::MouseEvent&) override;
 
     juce::PropertiesFile& settings;
-    Rack rack;
-    std::unique_ptr<sysaudio::Engine> engine; // after rack: destroyed first
-    sysaudio::Config config;
+    ui::ConsoleLook look;
+    Mixer mixer;
+    std::unique_ptr<sysaudio::Engine> engine; // after mixer: destroyed first
+    bool power = false;
     bool dirty = false;
-    int ticksSinceSave = 0;
+    int ticks = 0, ticksSinceSave = 0;
+    juce::String sessionName;
 
-    juce::LookAndFeel_V4 lookAndFeel;
+    // Top bar
+    juce::TextButton powerButton { "POWER" }, sessionButton, scanButton { "Plug-ins..." };
+    juce::Label titleLabel { {}, "UNDERTOW RACK" }, statusLabel;
 
-    juce::Label title { {}, "Undertow Rack" }, status;
-    juce::TextButton power { "Power Off" };
+    // Strips
+    juce::Viewport channelView;
+    juce::Component channelArea;
+    std::vector<std::unique_ptr<ui::ChannelStrip>> strips;
+    juce::TextButton addButton { "+" };
+    std::array<std::unique_ptr<ui::AuxStrip>, Mixer::numAux> auxStrips;
+    ui::MonitorPanel monitor { mixer };
 
-    juce::Label sourceLabel { {}, "Source" }, outputLabel { {}, "Output" };
-    juce::ComboBox sourceBox, outputBox;
-    juce::ListBox appList { "Apps", this };
-    juce::Label wholeSystemNote;
-    std::vector<sysaudio::AudioApp> apps;
-    static constexpr int appListHeight = 170, wholeNoteHeight = 40;
-    std::vector<sysaudio::OutputDevice> shownOutputs;
-    std::string shownDefaultName;
+    // Device lists shown in the monitor panel's menus
+    std::vector<sysaudio::Device> shownOutputs, shownInputs;
+    std::string shownDefaultOut, shownDefaultIn;
 
-    juce::ToggleButton shareToggle { "Share as an input device other apps can record from" };
-    juce::Label shareStatus;
-    static constexpr int shareHeight = 54;
-
-    juce::Label pluginsLabel { {}, "Plug-ins" };
-    std::array<SlotRow, Rack::numSlots> slotRows;
-
-    juce::Label volumeLabel { {}, "Volume" };
-    juce::Slider volume;
-    juce::TextButton scanButton { "Scan for plug-ins..." };
-
-    std::array<std::unique_ptr<juce::DocumentWindow>, Rack::numSlots> editorWindows;
+    std::map<std::pair<PluginChain*, int>, std::unique_ptr<juce::DocumentWindow>> editorWindows;
     std::unique_ptr<juce::DocumentWindow> scannerWindow;
+    std::unique_ptr<juce::AlertWindow> textDialog;
+    juce::TooltipWindow tooltips { this, 600 };
+
+    static constexpr int topBarHeight = 46, addColumnWidth = 44;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainComponent)
 };

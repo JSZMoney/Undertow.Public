@@ -55,12 +55,13 @@ private:
     {
     public:
         MainWindow (const juce::String& name, juce::PropertiesFile& settings)
-            : DocumentWindow (name, juce::Colour (0xff15181b),
+            : DocumentWindow (name, juce::Colour (0xff121518),
                               DocumentWindow::closeButton | DocumentWindow::minimiseButton)
         {
             setUsingNativeTitleBar (true);
             setContentOwned (new MainComponent (settings), true);
-            setResizable (false, false);
+            setResizable (true, false);
+            setResizeLimits (900, 700, 6000, 2000);
             centreWithSize (getWidth(), getHeight());
             setVisible (true);
         }

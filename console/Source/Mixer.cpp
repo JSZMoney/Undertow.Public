@@ -1,0 +1,479 @@
+#include "Mixer.h"
+
+#include <cmath>
+
+namespace
+{
+float dbToGain (float db) noexcept
+{
+    return db <= Mixer::minDb ? 0.0f : std::pow (10.0f, db * 0.05f);
+}
+
+void bumpMax (std::atomic<float>& a, float v) noexcept
+{
+    float cur = a.load (std::memory_order_relaxed);
+    while (v > cur && ! a.compare_exchange_weak (cur, v, std::memory_order_relaxed))
+    {
+    }
+}
+
+// Linear ramp from current to target over n samples; leaves current at target.
+struct Ramp
+{
+    float value, step;
+    Ramp (float& current, float target, int n) noexcept
+        : value (current), step (n > 0 ? (target - current) / (float) n : 0.0f)
+    {
+        current = target;
+    }
+    float next() noexcept
+    {
+        const float v = value;
+        value += step;
+        return v;
+    }
+};
+
+float safe (float v) noexcept { return std::isfinite (v) ? juce::jlimit (-1.0f, 1.0f, v) : 0.0f; }
+
+const char* kindName (sysaudio::SourceKind k)
+{
+    switch (k)
+    {
+        case sysaudio::SourceKind::app: return "app";
+        case sysaudio::SourceKind::input: return "input";
+        case sysaudio::SourceKind::otherApps: break;
+    }
+    return "other";
+}
+
+sysaudio::SourceKind kindFromName (const juce::String& s)
+{
+    if (s == "app") return sysaudio::SourceKind::app;
+    if (s == "input") return sysaudio::SourceKind::input;
+    return sysaudio::SourceKind::otherApps;
+}
+} // namespace
+
+//==============================================================================
+void Mixer::Meter::push (const float* l, const float* r, int n) noexcept
+{
+    float pl = 0.0f, pr = 0.0f;
+    for (int i = 0; i < n; ++i)
+    {
+        pl = std::max (pl, std::abs (l[i]));
+        pr = std::max (pr, std::abs (r[i]));
+    }
+    bumpMax (left, std::isfinite (pl) ? pl : 0.0f);
+    bumpMax (right, std::isfinite (pr) ? pr : 0.0f);
+}
+
+std::pair<float, float> Mixer::Meter::take() noexcept
+{
+    return { left.exchange (0.0f), right.exchange (0.0f) };
+}
+
+Mixer::Channel::Channel (juce::AudioPluginFormatManager& fm, int id)
+    : uid (id), chain (std::make_unique<PluginChain> (fm, channelSlots))
+{
+    l.assign ((size_t) sysaudio::maxBlock, 0.0f);
+    r.assign ((size_t) sysaudio::maxBlock, 0.0f);
+    dryL.assign ((size_t) sysaudio::maxBlock, 0.0f);
+    dryR.assign ((size_t) sysaudio::maxBlock, 0.0f);
+}
+
+Mixer::Aux::Aux (juce::AudioPluginFormatManager& fm) : chain (std::make_unique<PluginChain> (fm, auxSlots))
+{
+    l.assign ((size_t) sysaudio::maxBlock, 0.0f);
+    r.assign ((size_t) sysaudio::maxBlock, 0.0f);
+}
+
+//==============================================================================
+Mixer::Mixer()
+{
+    formatManager.addDefaultFormats(); // AU + VST3 (JUCE_PLUGINHOST_AU / _VST3)
+
+    for (int i = 0; i < numAux; ++i)
+    {
+        aux[(size_t) i] = std::make_unique<Aux> (formatManager);
+        aux[(size_t) i]->name = "AUX " + juce::String (i + 1);
+    }
+
+    mainL.assign ((size_t) sysaudio::maxBlock, 0.0f);
+    mainR.assign ((size_t) sysaudio::maxBlock, 0.0f);
+    recL.assign ((size_t) sysaudio::maxBlock, 0.0f);
+    recR.assign ((size_t) sysaudio::maxBlock, 0.0f);
+}
+
+Mixer::~Mixer()
+{
+    const juce::SpinLock::ScopedLockType sl (structureLock);
+    channels.clear();
+}
+
+//==============================================================================
+Mixer::Channel& Mixer::addChannel (const sysaudio::SourceSpec& source, const juce::String& name)
+{
+    auto ch = std::make_unique<Channel> (formatManager, nextUid++);
+    ch->source = source;
+    ch->name = name;
+    ch->chain->prepare (sampleRate, blockSize);
+
+    auto& ref = *ch;
+    {
+        const juce::SpinLock::ScopedLockType sl (structureLock);
+        channels.push_back (std::move (ch));
+    }
+    structureChanged();
+    return ref;
+}
+
+void Mixer::removeChannel (int uid)
+{
+    std::unique_ptr<Channel> old;
+    {
+        const juce::SpinLock::ScopedLockType sl (structureLock);
+        for (auto it = channels.begin(); it != channels.end(); ++it)
+            if ((*it)->uid == uid)
+            {
+                old = std::move (*it);
+                channels.erase (it);
+                break;
+            }
+    }
+    if (old != nullptr)
+    {
+        old->chain->onSlotAboutToChange = nullptr;
+        old->chain->onSlotChanged = nullptr;
+        old.reset();
+        structureChanged();
+    }
+}
+
+void Mixer::moveChannel (int uid, int delta)
+{
+    {
+        const juce::SpinLock::ScopedLockType sl (structureLock);
+        for (size_t i = 0; i < channels.size(); ++i)
+            if (channels[i]->uid == uid)
+            {
+                const int j = (int) i + delta;
+                if (j < 0 || j >= (int) channels.size())
+                    return;
+                std::swap (channels[i], channels[(size_t) j]);
+                break;
+            }
+    }
+    structureChanged();
+}
+
+void Mixer::clearChannels()
+{
+    std::vector<std::unique_ptr<Channel>> old;
+    {
+        const juce::SpinLock::ScopedLockType sl (structureLock);
+        std::swap (old, channels);
+    }
+    for (auto& c : old)
+    {
+        c->chain->onSlotAboutToChange = nullptr;
+        c->chain->onSlotChanged = nullptr;
+    }
+    old.clear();
+    structureChanged();
+}
+
+Mixer::Channel* Mixer::findChannel (int uid)
+{
+    for (auto& c : channels)
+        if (c->uid == uid)
+            return c.get();
+    return nullptr;
+}
+
+std::vector<sysaudio::SourceSpec> Mixer::sources()
+{
+    std::vector<sysaudio::SourceSpec> list;
+    pendingOrder.clear();
+    for (auto& c : channels)
+    {
+        if ((int) list.size() >= sysaudio::maxSources)
+            break;
+        list.push_back (c->source);
+        pendingOrder.push_back (c->uid);
+    }
+    return list;
+}
+
+void Mixer::structureChanged()
+{
+    if (onStructureChanged)
+        onStructureChanged();
+}
+
+//==============================================================================
+void Mixer::prepare (double newSampleRate, int maxBlockSize)
+{
+    sampleRate = newSampleRate;
+    blockSize = juce::jlimit (16, sysaudio::maxBlock, maxBlockSize);
+
+    const juce::SpinLock::ScopedLockType sl (structureLock);
+    for (auto& c : channels)
+    {
+        c->chain->prepare (sampleRate, blockSize);
+        const auto it = std::find (pendingOrder.begin(), pendingOrder.end(), c->uid);
+        c->sourceIndex = it != pendingOrder.end() ? (int) (it - pendingOrder.begin()) : -1;
+        c->gainL = c->gainR = c->gainRec = 0.0f;
+        for (auto& g : c->gainSend)
+            g = 0.0f;
+    }
+    for (auto& a : aux)
+    {
+        a->chain->prepare (sampleRate, blockSize);
+        a->gain = 0.0f;
+    }
+    gainMain = 0.0f;
+}
+
+void Mixer::render (const sysaudio::Block& block) noexcept
+{
+    juce::ScopedNoDenormals noDenormals;
+
+    const juce::SpinLock::ScopedTryLockType tl (structureLock);
+    if (! tl.isLocked())
+        return; // channels are being added/removed: one silent block
+
+    const int n = juce::jmin (block.numFrames, sysaudio::maxBlock);
+    const bool print = printFx.load (std::memory_order_relaxed);
+
+    std::fill (mainL.begin(), mainL.begin() + n, 0.0f);
+    std::fill (mainR.begin(), mainR.begin() + n, 0.0f);
+    std::fill (recL.begin(), recL.begin() + n, 0.0f);
+    std::fill (recR.begin(), recR.begin() + n, 0.0f);
+    for (auto& a : aux)
+    {
+        std::fill (a->l.begin(), a->l.begin() + n, 0.0f);
+        std::fill (a->r.begin(), a->r.begin() + n, 0.0f);
+    }
+
+    bool anySolo = false;
+    for (auto& c : channels)
+        anySolo = anySolo || c->solo.load (std::memory_order_relaxed);
+
+    // Channel strips
+    for (auto& cp : channels)
+    {
+        auto& c = *cp;
+        float* l = c.l.data();
+        float* r = c.r.data();
+
+        const int idx = c.sourceIndex.load (std::memory_order_relaxed);
+        if (idx >= 0 && idx < block.numSources)
+        {
+            std::copy (block.sourceL[idx], block.sourceL[idx] + n, l);
+            std::copy (block.sourceR[idx], block.sourceR[idx] + n, r);
+        }
+        else
+        {
+            std::fill (l, l + n, 0.0f);
+            std::fill (r, r + n, 0.0f);
+        }
+
+        if (! print)
+        {
+            std::copy (l, l + n, c.dryL.data());
+            std::copy (r, r + n, c.dryR.data());
+        }
+
+        c.chain->process (l, r, n);
+
+        const float fader = dbToGain (c.faderDb.load (std::memory_order_relaxed));
+        const float pan = juce::jlimit (-1.0f, 1.0f, c.pan.load (std::memory_order_relaxed));
+        const bool on = ! c.mute.load (std::memory_order_relaxed) && (! anySolo || c.solo.load (std::memory_order_relaxed));
+        const float panL = pan > 0.0f ? 1.0f - pan : 1.0f;
+        const float panR = pan < 0.0f ? 1.0f + pan : 1.0f;
+
+        Ramp gl (c.gainL, on ? fader * panL : 0.0f, n);
+        Ramp gr (c.gainR, on ? fader * panR : 0.0f, n);
+        Ramp grec (c.gainRec, c.rec.load (std::memory_order_relaxed) ? 1.0f : 0.0f, n);
+        Ramp g0 (c.gainSend[0], on ? fader * dbToGain (c.sendDb[0].load (std::memory_order_relaxed)) : 0.0f, n);
+        Ramp g1 (c.gainSend[1], on ? fader * dbToGain (c.sendDb[1].load (std::memory_order_relaxed)) : 0.0f, n);
+
+        const float* rl = print ? l : c.dryL.data();
+        const float* rr = print ? r : c.dryR.data();
+        auto& a0 = *aux[0];
+        auto& a1 = *aux[1];
+
+        for (int i = 0; i < n; ++i)
+        {
+            const float s0 = g0.next(), s1 = g1.next(), sr = grec.next();
+            a0.l[(size_t) i] += l[i] * s0;
+            a0.r[(size_t) i] += r[i] * s0;
+            a1.l[(size_t) i] += l[i] * s1;
+            a1.r[(size_t) i] += r[i] * s1;
+            recL[(size_t) i] += rl[i] * sr;
+            recR[(size_t) i] += rr[i] * sr;
+
+            l[i] *= gl.next();
+            r[i] *= gr.next();
+            mainL[(size_t) i] += l[i];
+            mainR[(size_t) i] += r[i];
+        }
+        c.meter.push (l, r, n);
+    }
+
+    // Aux returns
+    for (auto& ap : aux)
+    {
+        auto& a = *ap;
+        a.chain->process (a.l.data(), a.r.data(), n);
+        const float target = a.mute.load (std::memory_order_relaxed) ? 0.0f : dbToGain (a.faderDb.load (std::memory_order_relaxed));
+        Ramp g (a.gain, target, n);
+        for (int i = 0; i < n; ++i)
+        {
+            const float v = g.next();
+            a.l[(size_t) i] *= v;
+            a.r[(size_t) i] *= v;
+            mainL[(size_t) i] += a.l[(size_t) i];
+            mainR[(size_t) i] += a.r[(size_t) i];
+            if (print)
+            {
+                recL[(size_t) i] += a.l[(size_t) i];
+                recR[(size_t) i] += a.r[(size_t) i];
+            }
+        }
+        a.meter.push (a.l.data(), a.r.data(), n);
+    }
+
+    // Monitor
+    float monitor = monitorMute.load (std::memory_order_relaxed) ? 0.0f : dbToGain (monitorDb.load (std::memory_order_relaxed));
+    if (dim.load (std::memory_order_relaxed))
+        monitor *= dbToGain (dimDb);
+    const bool monoSum = mono.load (std::memory_order_relaxed);
+    Ramp gm (gainMain, monitor, n);
+    for (int i = 0; i < n; ++i)
+    {
+        const float g = gm.next();
+        float a = mainL[(size_t) i], b = mainR[(size_t) i];
+        if (monoSum)
+            a = b = 0.5f * (a + b);
+        block.mainL[i] = safe (a * g);
+        block.mainR[i] = safe (b * g);
+    }
+    mainMeter.push (block.mainL, block.mainR, n);
+
+    // Record bus
+    for (int i = 0; i < n; ++i)
+    {
+        recL[(size_t) i] = safe (recL[(size_t) i]);
+        recR[(size_t) i] = safe (recR[(size_t) i]);
+    }
+    recordMeter.push (recL.data(), recR.data(), n);
+    if (block.recordL != nullptr && block.recordR != nullptr)
+    {
+        std::copy (recL.begin(), recL.begin() + n, block.recordL);
+        std::copy (recR.begin(), recR.begin() + n, block.recordR);
+    }
+}
+
+//==============================================================================
+std::unique_ptr<juce::XmlElement> Mixer::saveState() const
+{
+    auto xml = std::make_unique<juce::XmlElement> ("MIXER");
+    xml->setAttribute ("version", 2);
+    xml->setAttribute ("monitorDb", (double) monitorDb.load());
+    xml->setAttribute ("monitorMute", monitorMute.load());
+    xml->setAttribute ("dim", dim.load());
+    xml->setAttribute ("mono", mono.load());
+    xml->setAttribute ("printFx", printFx.load());
+    xml->setAttribute ("output", juce::String (outputUid));
+    xml->setAttribute ("record", juce::String (recordUid));
+    xml->setAttribute ("input", juce::String (inputUid));
+
+    for (auto& c : channels)
+    {
+        auto* e = xml->createNewChildElement ("CHANNEL");
+        e->setAttribute ("kind", kindName (c->source.kind));
+        e->setAttribute ("app", juce::String (c->source.appId));
+        e->setAttribute ("inputChannel", c->source.inputChannel);
+        e->setAttribute ("stereo", c->source.stereo);
+        e->setAttribute ("name", c->name);
+        e->setAttribute ("faderDb", (double) c->faderDb.load());
+        e->setAttribute ("pan", (double) c->pan.load());
+        for (int k = 0; k < numAux; ++k)
+            e->setAttribute ("send" + juce::String (k + 1), (double) c->sendDb[k].load());
+        e->setAttribute ("mute", c->mute.load());
+        e->setAttribute ("solo", c->solo.load());
+        e->setAttribute ("rec", c->rec.load());
+        e->addChildElement (c->chain->saveState ("CHAIN").release());
+    }
+
+    for (int k = 0; k < numAux; ++k)
+    {
+        auto& a = *aux[(size_t) k];
+        auto* e = xml->createNewChildElement ("AUX");
+        e->setAttribute ("index", k);
+        e->setAttribute ("faderDb", (double) a.faderDb.load());
+        e->setAttribute ("mute", a.mute.load());
+        e->addChildElement (a.chain->saveState ("CHAIN").release());
+    }
+    return xml;
+}
+
+void Mixer::restoreState (const juce::XmlElement& xml)
+{
+    if (! xml.hasTagName ("MIXER"))
+        return;
+
+    monitorDb = (float) xml.getDoubleAttribute ("monitorDb", 0.0);
+    monitorMute = xml.getBoolAttribute ("monitorMute", false);
+    dim = xml.getBoolAttribute ("dim", false);
+    mono = xml.getBoolAttribute ("mono", false);
+    printFx = xml.getBoolAttribute ("printFx", true);
+    outputUid = xml.getStringAttribute ("output").toStdString();
+    recordUid = xml.getStringAttribute ("record").toStdString();
+    inputUid = xml.getStringAttribute ("input").toStdString();
+
+    // Build the new channel list without telling anyone, then announce it once.
+    auto handler = std::move (onStructureChanged);
+    onStructureChanged = nullptr;
+    clearChannels();
+
+    for (auto* e : xml.getChildWithTagNameIterator ("CHANNEL"))
+    {
+        sysaudio::SourceSpec s;
+        s.kind = kindFromName (e->getStringAttribute ("kind"));
+        s.appId = e->getStringAttribute ("app").toStdString();
+        s.inputChannel = e->getIntAttribute ("inputChannel", 0);
+        s.stereo = e->getBoolAttribute ("stereo", false);
+
+        auto& c = addChannel (s, e->getStringAttribute ("name", "Channel"));
+        c.faderDb = (float) e->getDoubleAttribute ("faderDb", 0.0);
+        c.pan = (float) e->getDoubleAttribute ("pan", 0.0);
+        for (int k = 0; k < numAux; ++k)
+            c.sendDb[k] = (float) e->getDoubleAttribute ("send" + juce::String (k + 1), minDb);
+        c.mute = e->getBoolAttribute ("mute", false);
+        c.solo = e->getBoolAttribute ("solo", false);
+        c.rec = e->getBoolAttribute ("rec", true);
+        if (auto* chain = e->getChildByName ("CHAIN"))
+            c.chain->restoreState (*chain);
+    }
+
+    for (int k = 0; k < numAux; ++k)
+    {
+        const juce::XmlElement* e = nullptr;
+        for (auto* x : xml.getChildWithTagNameIterator ("AUX"))
+            if (x->getIntAttribute ("index", -1) == k)
+                e = x;
+
+        auto& a = *aux[(size_t) k];
+        a.faderDb = e != nullptr ? (float) e->getDoubleAttribute ("faderDb", 0.0) : 0.0f;
+        a.mute = e != nullptr && e->getBoolAttribute ("mute", false);
+        const juce::XmlElement empty ("CHAIN");
+        const auto* chain = e != nullptr ? e->getChildByName ("CHAIN") : nullptr;
+        a.chain->restoreState (chain != nullptr ? *chain : empty);
+    }
+
+    onStructureChanged = std::move (handler);
+    structureChanged();
+}

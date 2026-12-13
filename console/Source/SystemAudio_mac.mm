@@ -1,11 +1,13 @@
-// macOS implementation: Core Audio process taps (macOS 14.2+).
+// macOS implementation: Core Audio process taps (macOS 14.2+) plus hardware devices.
 //
-// While Power is on:
-//   tap  (whole system minus this app, or a mixdown of the chosen apps; muted while tapped)
-//    -> private aggregate device (main sub-device = the real output, plus the tap)
-//    -> IOProc: read tap, run the rack, write the result to the output's first two channels.
-// Turning Power off or quitting destroys the tap and aggregate, so normal audio comes back.
-// Nothing here is installed or written outside this process.
+// While Power is on, one private aggregate device joins:
+//   - the monitor output device (the clock), and optionally a record output device
+//     (e.g. Serato Virtual Audio) and a hardware input device (mic / interface)
+//   - one tap per app channel (a mixdown of that app's processes, muted while tapped),
+//     plus one "all other apps" tap (everything except this app and the app channels)
+// One IOProc reads every source, runs the mixer, and writes the monitor mix and the record
+// mix. Turning Power off or quitting destroys the taps and the aggregate, so normal audio
+// comes back. Nothing here is installed or written outside this process.
 
 #import <AppKit/AppKit.h>
 #import <CoreAudio/AudioHardware.h>
@@ -70,15 +72,38 @@ NSString* getString (AudioObjectID obj, AudioObjectPropertySelector sel)
 
 std::string str (NSString* s) { return s != nil ? std::string (s.UTF8String) : std::string(); }
 
-int streamCount (AudioObjectID dev, AudioObjectPropertyScope scope)
+// Channels in each stream of a device, in stream order.
+std::vector<int> streamChannels (AudioObjectID dev, AudioObjectPropertyScope scope)
 {
-    return (int) getIDList (dev, kAudioDevicePropertyStreams, scope).size();
+    std::vector<int> result;
+    if (dev == kAudioObjectUnknown)
+        return result;
+    auto a = addr (kAudioDevicePropertyStreamConfiguration, scope);
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize (dev, &a, 0, nullptr, &size) != noErr || size < sizeof (UInt32))
+        return result;
+    std::vector<UInt8> storage (size);
+    auto* list = reinterpret_cast<AudioBufferList*> (storage.data());
+    if (AudioObjectGetPropertyData (dev, &a, 0, nullptr, &size, list) != noErr)
+        return result;
+    for (UInt32 i = 0; i < list->mNumberBuffers; ++i)
+        result.push_back ((int) list->mBuffers[i].mNumberChannels);
+    return result;
 }
 
-AudioObjectID deviceForUID (NSString* uid)
+int totalChannels (AudioObjectID dev, AudioObjectPropertyScope scope)
 {
-    if (uid.length == 0)
+    int n = 0;
+    for (int c : streamChannels (dev, scope))
+        n += c;
+    return n;
+}
+
+AudioObjectID deviceForUID (const std::string& uidString)
+{
+    if (uidString.empty())
         return kAudioObjectUnknown;
+    NSString* uid = @(uidString.c_str());
     auto a = addr (kAudioHardwarePropertyTranslateUIDToDevice);
     CFStringRef cfUid = (__bridge CFStringRef) uid;
     AudioObjectID dev = kAudioObjectUnknown;
@@ -88,24 +113,47 @@ AudioObjectID deviceForUID (NSString* uid)
     return dev;
 }
 
-AudioObjectID defaultOutputDevice()
+AudioObjectID defaultDevice (AudioObjectPropertySelector sel)
 {
     AudioObjectID dev = kAudioObjectUnknown;
-    getProp (kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, dev);
+    getProp (kAudioObjectSystemObject, sel, dev);
     return dev;
+}
+
+NSString* const aggregateUIDPrefix = @"com.undertowaudio.rack.aggregate.";
+
+Device deviceInfo (AudioObjectID dev)
+{
+    Device d;
+    if (dev == kAudioObjectUnknown)
+        return d;
+    d.uid = str (getString (dev, kAudioDevicePropertyDeviceUID));
+    d.name = str (getString (dev, kAudioObjectPropertyName));
+    d.inputChannels = totalChannels (dev, kAudioObjectPropertyScopeInput);
+    d.outputChannels = totalChannels (dev, kAudioObjectPropertyScopeOutput);
+    return d;
+}
+
+std::vector<Device> allDevices()
+{
+    std::vector<Device> list;
+    for (auto dev : getIDList (kAudioObjectSystemObject, kAudioHardwarePropertyDevices))
+    {
+        NSString* uid = getString (dev, kAudioDevicePropertyDeviceUID);
+        if (uid == nil || [uid hasPrefix: aggregateUIDPrefix] || [uid hasPrefix: @"com.undertowaudio.rack."])
+            continue;
+        list.push_back (deviceInfo (dev));
+    }
+    return list;
 }
 
 // Property changes that can make us rebuild
 const AudioObjectPropertySelector systemSelectors[] = { kAudioHardwarePropertyDefaultOutputDevice,
+                                                        kAudioHardwarePropertyDefaultInputDevice,
                                                         kAudioHardwarePropertyDevices,
                                                         kAudioHardwarePropertyProcessObjectList };
 const AudioObjectPropertySelector deviceSelectors[] = { kAudioDevicePropertyNominalSampleRate,
                                                         kAudioDevicePropertyDeviceIsAlive };
-
-NSString* const aggregateUIDPrefix = @"com.undertowaudio.rack.aggregate.";
-
-// Fixed, so other apps remember "Undertow Rack" as their input between launches
-NSString* const shareDeviceUID = @"com.undertowaudio.rack.share";
 
 //==============================================================================
 // Audio client processes, grouped into apps (Chrome's helpers count as Chrome, etc.)
@@ -235,14 +283,43 @@ std::string formatRate (double sr)
     return buf;
 }
 
+// Where one channel lives in an IOProc buffer list
+struct ChanRef
+{
+    int buffer = -1;
+    int channel = 0;
+};
+
+// Maps a device channel (0-based) to a buffer/channel, given where the device's streams start.
+ChanRef locate (const std::vector<int>& streams, int firstBuffer, int channel)
+{
+    int c = channel;
+    for (size_t s = 0; s < streams.size(); ++s)
+    {
+        if (c < streams[s])
+            return { firstBuffer + (int) s, c };
+        c -= streams[s];
+    }
+    return {};
+}
+
 //==============================================================================
 class MacEngine final : public Engine
 {
 public:
     explicit MacEngine (RenderCallback& cb) : callback (cb)
     {
-        left.resize (maxScratch);
-        right.resize (maxScratch);
+        scratch.assign ((size_t) (2 * maxSources + 4) * (size_t) maxBlock, 0.0f);
+        for (int i = 0; i < maxSources; ++i)
+        {
+            srcL[i] = scratch.data() + (size_t) (2 * i) * maxBlock;
+            srcR[i] = scratch.data() + (size_t) (2 * i + 1) * maxBlock;
+        }
+        float* tail = scratch.data() + (size_t) (2 * maxSources) * maxBlock;
+        outMainL = tail;
+        outMainR = tail + maxBlock;
+        outRecL = tail + 2 * maxBlock;
+        outRecR = tail + 3 * maxBlock;
 
         // Blocks hold a weak handle, so they never touch a deleted engine
         std::weak_ptr<MacEngine*> weak = alive;
@@ -275,63 +352,59 @@ public:
         }
 
         teardown();
-        teardownShare();
     }
 
     //==========================================================================
     void setConfig (const Config& c) override
     {
-        const bool sameSource = c.source == config.source && c.selectedApps == config.selectedApps;
-        const bool sameMain = sameSource && c.power == config.power && c.outputUid == config.outputUid;
-        const bool sameShare = sameSource && c.share == config.share;
+        const bool same = c.power == config.power && c.sources == config.sources && c.outputUid == config.outputUid
+                       && c.recordUid == config.recordUid && c.inputUid == config.inputUid;
         config = c;
-        if (! sameMain)
+        if (! same)
             apply();
-        if (! sameShare)
-            applyShare();
-        if ((! sameMain || ! sameShare) && onChange)
-            onChange();
     }
 
     Config getConfig() const override { return config; }
 
-    std::vector<OutputDevice> outputDevices() override
+    std::vector<Device> outputDevices() override
     {
-        std::vector<OutputDevice> list;
-        for (auto dev : getIDList (kAudioObjectSystemObject, kAudioHardwarePropertyDevices))
-        {
-            NSString* uid = getString (dev, kAudioDevicePropertyDeviceUID);
-            if (uid == nil || [uid hasPrefix: aggregateUIDPrefix] || [uid isEqualToString: shareDeviceUID] || streamCount (dev, kAudioObjectPropertyScopeOutput) == 0)
-                continue;
-            list.push_back ({ str (uid), str (getString (dev, kAudioObjectPropertyName)) });
-        }
+        std::vector<Device> list;
+        for (auto& d : allDevices())
+            if (d.outputChannels > 0)
+                list.push_back (d);
+        return list;
+    }
+
+    std::vector<Device> inputDevices() override
+    {
+        std::vector<Device> list;
+        for (auto& d : allDevices())
+            if (d.inputChannels > 0)
+                list.push_back (d);
         return list;
     }
 
     std::string defaultOutputName() override
     {
-        return str (getString (defaultOutputDevice(), kAudioObjectPropertyName));
+        return str (getString (defaultDevice (kAudioHardwarePropertyDefaultOutputDevice), kAudioObjectPropertyName));
     }
+
+    Device defaultInput() override { return deviceInfo (defaultDevice (kAudioHardwarePropertyDefaultInputDevice)); }
+
+    Device currentInput() override { return deviceInfo (resolveInput()); }
 
     std::vector<AudioApp> audioApps() override
     {
         std::map<std::string, AudioApp> apps;
-        std::set<std::string> selected (config.selectedApps.begin(), config.selectedApps.end());
-
         for (auto& p : listProcesses())
         {
-            if (! (p.regularApp || p.output || selected.count (p.appId) > 0))
+            if (! (p.regularApp || p.output))
                 continue;
             auto& app = apps[p.appId];
             app.id = p.appId;
             app.name = p.appName;
-            app.running = true;
             app.playing = app.playing || p.output;
         }
-
-        for (auto& id : config.selectedApps)
-            if (apps.count (id) == 0)
-                apps[id] = { id, displayNameForBundle (id), false, false };
 
         std::vector<AudioApp> list;
         for (auto& [id, app] : apps)
@@ -342,9 +415,26 @@ public:
         return list;
     }
 
+    std::string appName (const std::string& appId) override
+    {
+        for (auto& p : listProcesses())
+            if (p.appId == appId)
+                return p.appName;
+        return displayNameForBundle (appId);
+    }
+
     std::string status() const override { return statusText; }
-    std::string shareStatus() const override { return shareStatusText; }
     bool isRunning() const override { return running; }
+    bool isRecording() const override { return running && recordActive; }
+
+    SourceState sourceState (int index) const override
+    {
+        if (! config.power)
+            return SourceState::off;
+        if (index < 0 || index >= (int) states.size())
+            return SourceState::unavailable;
+        return states[(size_t) index];
+    }
 
 private:
     //==========================================================================
@@ -353,28 +443,52 @@ private:
         usedFallback = false;
         if (! config.outputUid.empty())
         {
-            auto dev = deviceForUID (@(config.outputUid.c_str()));
-            if (dev != kAudioObjectUnknown)
+            if (auto dev = deviceForUID (config.outputUid); dev != kAudioObjectUnknown)
                 return dev;
             usedFallback = true;
         }
-        return defaultOutputDevice();
+        return defaultDevice (kAudioHardwarePropertyDefaultOutputDevice);
     }
 
-    std::set<AudioObjectID> selectedProcessObjects() const
+    AudioObjectID resolveRecord() const { return deviceForUID (config.recordUid); }
+
+    AudioObjectID resolveInput() const
     {
-        std::set<std::string> selected (config.selectedApps.begin(), config.selectedApps.end());
+        if (! config.inputUid.empty())
+            if (auto dev = deviceForUID (config.inputUid); dev != kAudioObjectUnknown)
+                return dev;
+        return defaultDevice (kAudioHardwarePropertyDefaultInputDevice);
+    }
+
+    bool needsInput() const
+    {
+        return std::any_of (config.sources.begin(), config.sources.end(),
+                            [] (const SourceSpec& s) { return s.kind == SourceKind::input; });
+    }
+
+    std::set<std::string> appChannelIds() const
+    {
+        std::set<std::string> ids;
+        for (auto& s : config.sources)
+            if (s.kind == SourceKind::app)
+                ids.insert (s.appId);
+        return ids;
+    }
+
+    std::set<AudioObjectID> appChannelProcesses() const
+    {
+        const auto ids = appChannelIds();
         std::set<AudioObjectID> objs;
         for (auto& p : listProcesses())
-            if (selected.count (p.appId) > 0)
+            if (ids.count (p.appId) > 0)
                 objs.insert (p.object);
         return objs;
     }
 
     // Something changed in the system: rebuild only if it affects us.
-    void scheduleCheck (bool forceRebuild)
+    void scheduleCheck (bool deviceEvent)
     {
-        pendingForce = pendingForce || forceRebuild;
+        pendingDeviceEvent = pendingDeviceEvent || deviceEvent;
         if (checkPending)
             return;
         checkPending = true;
@@ -389,42 +503,37 @@ private:
     void check()
     {
         checkPending = false;
-        const bool deviceChanged = pendingForce;
-        pendingForce = false;
+        const bool deviceEvent = pendingDeviceEvent;
+        pendingDeviceEvent = false;
 
         if (config.power)
         {
             bool fallback = false;
-            bool rebuild = resolveOutput (fallback) != builtOutput;
+            bool rebuild = resolveOutput (fallback) != builtOutput
+                        || resolveRecord() != builtRecord
+                        || (needsInput() && resolveInput() != builtInput);
 
-            // The output's sample rate changed, or it went away
-            if (! rebuild && deviceChanged && running)
+            // A device's sample rate changed, or it went away
+            if (! rebuild && deviceEvent && running)
             {
+                for (auto dev : listenedDevices)
+                {
+                    UInt32 isAlive = 1;
+                    getProp (dev, kAudioDevicePropertyDeviceIsAlive, isAlive);
+                    if (isAlive == 0)
+                        rebuild = true;
+                }
                 Float64 rate = 0;
-                UInt32 isAlive = 1;
-                getProp (builtOutput, kAudioDevicePropertyDeviceIsAlive, isAlive);
-                rebuild = isAlive == 0
-                       || (getProp (builtOutput, kAudioDevicePropertyNominalSampleRate, rate) && rate != builtRate);
+                if (getProp (builtOutput, kAudioDevicePropertyNominalSampleRate, rate) && rate != builtRate)
+                    rebuild = true;
             }
 
-            if (! rebuild && config.source == Source::selectedApps)
-                rebuild = selectedProcessObjects() != builtProcesses;
+            // An app channel's app started, quit, or gained/lost a helper process
+            if (! rebuild && ! appChannelIds().empty())
+                rebuild = appChannelProcesses() != builtAppProcesses;
+
             if (rebuild)
                 apply();
-        }
-
-        if (config.share)
-        {
-            bool rebuildShare = shareTap == kAudioObjectUnknown && config.source == Source::wholeSystem;
-            if (config.source == Source::selectedApps)
-                rebuildShare = selectedProcessObjects() != shareProcesses;
-            if (shareUsesOutput && ! rebuildShare)
-            {
-                bool fallback = false;
-                rebuildShare = resolveOutput (fallback) != shareOutput;
-            }
-            if (rebuildShare)
-                applyShare();
         }
 
         if (onChange)
@@ -435,6 +544,7 @@ private:
     void apply()
     {
         teardown();
+        states.assign (config.sources.size(), SourceState::unavailable);
         if (config.power)
             build();
         else
@@ -447,89 +557,139 @@ private:
     {
         teardown();
         statusText = message;
+        for (auto& s : states)
+            s = SourceState::unavailable;
+    }
+
+    AudioObjectID makeTap (CATapDescription* desc, OSStatus& err)
+    {
+        desc.name = @"Undertow Rack";
+        desc.UUID = [NSUUID UUID];
+        desc.muteBehavior = CATapMutedWhenTapped; // the original is silent only while we read it
+        if ([desc respondsToSelector: NSSelectorFromString (@"setPrivateTap:")])
+            [desc setValue: @YES forKey: @"privateTap"];
+
+        AudioObjectID tap = kAudioObjectUnknown;
+        err = AudioHardwareCreateProcessTap (desc, &tap);
+        return err == noErr ? tap : kAudioObjectUnknown;
     }
 
     void build()
     {
+        const int numSources = std::min ((int) config.sources.size(), maxSources);
+
+        // 1. Devices
         bool fallback = false;
         const AudioObjectID output = resolveOutput (fallback);
         builtOutput = output;
-        builtProcesses.clear();
-
         if (output == kAudioObjectUnknown)
             return fail ("No output device found.");
 
+        AudioObjectID record = resolveRecord();
+        builtRecord = record;
+        std::string recordNote;
+        if (! config.recordUid.empty() && record == kAudioObjectUnknown)
+            recordNote = " \xc2\xb7 record device not found";
+        if (record == output)
+        {
+            record = kAudioObjectUnknown;
+            recordNote = " \xc2\xb7 record device is the monitor output, so it's skipped";
+        }
+
+        const AudioObjectID input = needsInput() ? resolveInput() : kAudioObjectUnknown;
+        builtInput = input;
+
+        std::vector<AudioObjectID> subs { output };
+        if (record != kAudioObjectUnknown)
+            subs.push_back (record);
+        if (input != kAudioObjectUnknown && std::find (subs.begin(), subs.end(), input) == subs.end())
+            subs.push_back (input);
+
+        // 2. Taps, in source order
+        const auto procs = listProcesses();
+        const auto appIds = appChannelIds();
+        builtAppProcesses.clear();
+        for (auto& p : procs)
+            if (appIds.count (p.appId) > 0)
+                builtAppProcesses.insert (p.object);
+
+        tapForSource.assign ((size_t) maxSources, -1);
+        NSMutableArray* tapList = [NSMutableArray array];
+
+        for (int i = 0; i < numSources; ++i)
+        {
+            const auto& src = config.sources[(size_t) i];
+            CATapDescription* desc = nil;
+
+            if (src.kind == SourceKind::app)
+            {
+                NSMutableArray<NSNumber*>* objs = [NSMutableArray array];
+                for (auto& p : procs)
+                    if (p.appId == src.appId)
+                        [objs addObject: @(p.object)];
+                if (objs.count == 0)
+                {
+                    states[(size_t) i] = SourceState::notRunning;
+                    continue;
+                }
+                desc = [[CATapDescription alloc] initStereoMixdownOfProcesses: objs];
+            }
+            else if (src.kind == SourceKind::otherApps)
+            {
+                const AudioObjectID me = ownProcessObject();
+                if (me == kAudioObjectUnknown)
+                    return fail ("Couldn't identify this app to Core Audio (needed to avoid feedback). Try again.");
+                NSMutableArray<NSNumber*>* exclude = [NSMutableArray arrayWithObject: @(me)];
+                for (auto obj : builtAppProcesses)
+                    [exclude addObject: @(obj)];
+                desc = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses: exclude];
+            }
+            else
+            {
+                continue; // inputs are mapped below
+            }
+
+            OSStatus err = noErr;
+            const AudioObjectID tap = makeTap (desc, err);
+            if (tap == kAudioObjectUnknown)
+                return fail ("Couldn't start an audio tap (error " + std::to_string ((int) err)
+                             + "). Allow Undertow Rack in System Settings > Privacy & Security > "
+                               "Screen & System Audio Recording.");
+
+            tapForSource[(size_t) i] = (int) taps.size();
+            taps.push_back (tap);
+            states[(size_t) i] = SourceState::live;
+
+            NSString* tapUID = getString (tap, kAudioTapPropertyUID) ?: desc.UUID.UUIDString;
+            [tapList addObject: @{ @(kAudioSubTapUIDKey): tapUID, @(kAudioSubTapDriftCompensationKey): @YES }];
+        }
+
+        // 3. The aggregate device
+        NSMutableArray* subList = [NSMutableArray array];
+        for (size_t i = 0; i < subs.size(); ++i)
+        {
+            NSString* uid = getString (subs[i], kAudioDevicePropertyDeviceUID);
+            if (uid == nil)
+                return fail ("Couldn't read an audio device's ID.");
+            [subList addObject: @{ @(kAudioSubDeviceUIDKey): uid,
+                                   @(kAudioSubDeviceDriftCompensationKey): i == 0 ? @NO : @YES }];
+        }
+
         NSString* outputUID = getString (output, kAudioDevicePropertyDeviceUID);
         NSString* outputName = getString (output, kAudioObjectPropertyName) ?: @"output";
-        if (outputUID == nil)
-            return fail ("Couldn't read the output device.");
 
-        // 1. The tap
-        CATapDescription* desc = nil;
-        std::string what;
-
-        if (config.source == Source::wholeSystem)
-        {
-            const AudioObjectID me = ownProcessObject();
-            if (me == kAudioObjectUnknown)
-                return fail ("Couldn't identify this app to Core Audio (needed to avoid feedback). Try again.");
-            desc = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses: @[ @(me) ]];
-            what = "Whole system";
-        }
-        else
-        {
-            if (config.selectedApps.empty())
-            {
-                statusText = "No apps selected. Tick the apps to process below.";
-                return;
-            }
-            builtProcesses = selectedProcessObjects();
-            if (builtProcesses.empty())
-            {
-                statusText = "Waiting for a selected app to make sound...";
-                return;
-            }
-            NSMutableArray<NSNumber*>* objs = [NSMutableArray array];
-            for (auto o : builtProcesses)
-                [objs addObject: @(o)];
-            desc = [[CATapDescription alloc] initStereoMixdownOfProcesses: objs];
-            what = config.selectedApps.size() == 1 ? "1 app" : std::to_string (config.selectedApps.size()) + " apps";
-        }
-
-        desc.name = @"Undertow Rack";
-        desc.UUID = [NSUUID UUID];
-        desc.muteBehavior = CATapMutedWhenTapped; // original audio is silent only while we read it
-        if ([desc respondsToSelector: NSSelectorFromString (@"setPrivateTap:")])
-            [desc setValue: @YES forKey: @"privateTap"];
-
-        OSStatus err = AudioHardwareCreateProcessTap (desc, &tap);
-        if (err != noErr || tap == kAudioObjectUnknown)
-        {
-            tap = kAudioObjectUnknown;
-            return fail ("Couldn't start the audio tap (error " + std::to_string ((int) err)
-                         + "). Allow Undertow Rack in System Settings > Privacy & Security > "
-                           "Screen & System Audio Recording.");
-        }
-
-        NSString* tapUID = getString (tap, kAudioTapPropertyUID) ?: desc.UUID.UUIDString;
-
-        // 2. Private aggregate device: real output + the tap
-        NSString* aggUID = [aggregateUIDPrefix stringByAppendingString: NSUUID.UUID.UUIDString];
         NSDictionary* aggDesc = @{
             @(kAudioAggregateDeviceNameKey): @"Undertow Rack",
-            @(kAudioAggregateDeviceUIDKey): aggUID,
+            @(kAudioAggregateDeviceUIDKey): [aggregateUIDPrefix stringByAppendingString: NSUUID.UUID.UUIDString],
             @(kAudioAggregateDeviceMainSubDeviceKey): outputUID,
             @(kAudioAggregateDeviceIsPrivateKey): @YES,
             @(kAudioAggregateDeviceIsStackedKey): @NO,
             @(kAudioAggregateDeviceTapAutoStartKey): @YES,
-            @(kAudioAggregateDeviceSubDeviceListKey): @[ @{ @(kAudioSubDeviceUIDKey): outputUID } ],
-            @(kAudioAggregateDeviceTapListKey): @[ @{
-                @(kAudioSubTapUIDKey): tapUID,
-                @(kAudioSubTapDriftCompensationKey): @YES,
-            } ],
+            @(kAudioAggregateDeviceSubDeviceListKey): subList,
+            @(kAudioAggregateDeviceTapListKey): tapList,
         };
 
-        err = AudioHardwareCreateAggregateDevice ((__bridge CFDictionaryRef) aggDesc, &aggregate);
+        OSStatus err = AudioHardwareCreateAggregateDevice ((__bridge CFDictionaryRef) aggDesc, &aggregate);
         if (err != noErr || aggregate == kAudioObjectUnknown)
         {
             aggregate = kAudioObjectUnknown;
@@ -544,7 +704,8 @@ private:
             usleep (10000);
         }
 
-        // 3. Format and layout. Tap buffers come after the output device's own input streams.
+        // 4. Where everything lives in the IOProc's buffer lists: each sub-device's streams in
+        //    order, and the taps' streams after all of them (one interleaved stereo stream each).
         Float64 rate = 0;
         if (! getProp (aggregate, kAudioDevicePropertyNominalSampleRate, rate) || rate <= 0)
             getProp (output, kAudioDevicePropertyNominalSampleRate, rate);
@@ -553,15 +714,66 @@ private:
 
         UInt32 frames = 512;
         getProp (aggregate, kAudioDevicePropertyBufferFrameSize, frames);
-        chunk = std::clamp ((int) frames, 32, maxScratch);
-        tapBufferIndex = (UInt32) streamCount (output, kAudioObjectPropertyScopeInput);
+        chunk = std::clamp ((int) frames, 32, maxBlock);
 
+        int inBase = 0, outBase = 0;
+        int inputBase = -1, recordBase = -1;
+        std::vector<int> inputStreams, mainStreams, recordStreams;
+        for (auto dev : subs)
+        {
+            const auto ins = streamChannels (dev, kAudioObjectPropertyScopeInput);
+            const auto outs = streamChannels (dev, kAudioObjectPropertyScopeOutput);
+            if (dev == input)
+            {
+                inputBase = inBase;
+                inputStreams = ins;
+            }
+            if (dev == output)
+                mainStreams = outs;
+            if (dev == record)
+            {
+                recordBase = outBase;
+                recordStreams = outs;
+            }
+            inBase += (int) ins.size();
+            outBase += (int) outs.size();
+        }
+        deviceInBuffers = inBase;
+        expectedOutBuffers = outBase;
+        numTaps = (int) taps.size();
+
+        mainRefL = locate (mainStreams, 0, 0);
+        mainRefR = locate (mainStreams, 0, 1);
+        recordActive = record != kAudioObjectUnknown;
+        recRefL = recordActive ? locate (recordStreams, recordBase, 0) : ChanRef {};
+        recRefR = recordActive ? locate (recordStreams, recordBase, 1) : ChanRef {};
+
+        for (int i = 0; i < maxSources; ++i)
+            inRefL[i] = inRefR[i] = {};
+
+        for (int i = 0; i < numSources; ++i)
+        {
+            const auto& src = config.sources[(size_t) i];
+            if (src.kind != SourceKind::input)
+                continue;
+            if (input == kAudioObjectUnknown)
+                continue; // stays unavailable
+            const ChanRef l = locate (inputStreams, inputBase, src.inputChannel);
+            const ChanRef r = src.stereo ? locate (inputStreams, inputBase, src.inputChannel + 1) : l;
+            if (l.buffer < 0 || r.buffer < 0)
+                continue;
+            inRefL[i] = l;
+            inRefR[i] = r;
+            states[(size_t) i] = SourceState::live;
+        }
+
+        activeSources = numSources;
         builtRate = 0; // the output's own rate, to spot changes later
         getProp (output, kAudioDevicePropertyNominalSampleRate, builtRate);
         callback.prepare (rate, chunk);
         prepared = true;
 
-        // 4. Run
+        // 5. Run
         err = AudioDeviceCreateIOProcID (aggregate, &MacEngine::ioProc, this, &procID);
         if (err != noErr || procID == nullptr)
         {
@@ -573,154 +785,36 @@ private:
         if (err != noErr)
             return fail ("Couldn't start audio (error " + std::to_string ((int) err) + ").");
 
-        // Rebuild if the output's sample rate changes or it goes away
-        listenedDevice = output;
-        for (auto sel : deviceSelectors)
-        {
-            auto a = addr (sel);
-            AudioObjectAddPropertyListenerBlock (listenedDevice, &a, dispatch_get_main_queue(), deviceListener);
-        }
+        // Rebuild if a device's sample rate changes or it goes away
+        listenedDevices = subs;
+        for (auto dev : listenedDevices)
+            for (auto sel : deviceSelectors)
+            {
+                auto a = addr (sel);
+                AudioObjectAddPropertyListenerBlock (dev, &a, dispatch_get_main_queue(), deviceListener);
+            }
 
         running = true;
-        statusText = what + " \xe2\x86\x92 " + str (outputName) + " \xc2\xb7 " + formatRate (rate)
-                   + (fallback ? " (chosen output not found; using default)" : "");
-    }
-
-    //==========================================================================
-    // The shared input device: an unmuted, non-private tap in a public aggregate device.
-    // No IOProc here; the tap runs whenever another app reads the device.
-    void applyShare()
-    {
-        teardownShare();
-        if (config.share)
-            buildShare();
-        else
-            shareStatusText.clear();
-    }
-
-    void failShare (const std::string& message)
-    {
-        teardownShare();
-        shareStatusText = message;
-    }
-
-    void buildShare()
-    {
-        shareProcesses.clear();
-        shareUsesOutput = false;
-        shareOutput = kAudioObjectUnknown;
-
-        CATapDescription* desc = nil;
-        if (config.source == Source::wholeSystem)
-        {
-            const AudioObjectID me = ownProcessObject();
-            if (me == kAudioObjectUnknown)
-                return failShare ("Sharing: couldn't identify this app to Core Audio. Try again.");
-            desc = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses: @[ @(me) ]];
-        }
-        else
-        {
-            if (config.selectedApps.empty())
-                return failShare ("Sharing: no apps selected.");
-            shareProcesses = selectedProcessObjects();
-            if (shareProcesses.empty())
-            {
-                shareStatusText = "Sharing: waiting for a selected app to make sound...";
-                return;
-            }
-            NSMutableArray<NSNumber*>* objs = [NSMutableArray array];
-            for (auto o : shareProcesses)
-                [objs addObject: @(o)];
-            desc = [[CATapDescription alloc] initStereoMixdownOfProcesses: objs];
-        }
-
-        desc.name = @"Undertow Rack (shared)";
-        desc.UUID = [NSUUID UUID];
-        desc.muteBehavior = CATapUnmuted; // you still hear everything normally
-        if ([desc respondsToSelector: NSSelectorFromString (@"setPrivateTap:")])
-            [desc setValue: @NO forKey: @"privateTap"]; // other apps must be able to read it
-
-        OSStatus err = AudioHardwareCreateProcessTap (desc, &shareTap);
-        if (err != noErr || shareTap == kAudioObjectUnknown)
-        {
-            shareTap = kAudioObjectUnknown;
-            return failShare ("Sharing: couldn't start the audio tap (error " + std::to_string ((int) err)
-                              + "). Allow Undertow Rack in System Settings > Privacy & Security > "
-                                "Screen & System Audio Recording.");
-        }
-
-        NSString* tapUID = getString (shareTap, kAudioTapPropertyUID) ?: desc.UUID.UUIDString;
-        NSArray* tapList = @[ @{ @(kAudioSubTapUIDKey): tapUID, @(kAudioSubTapDriftCompensationKey): @NO } ];
-
-        // First try a device that is only the tap: input-only, the cleanest for other apps.
-        NSMutableDictionary* aggDesc = [@{
-            @(kAudioAggregateDeviceNameKey): @"Undertow Rack",
-            @(kAudioAggregateDeviceUIDKey): shareDeviceUID,
-            @(kAudioAggregateDeviceIsPrivateKey): @NO,
-            @(kAudioAggregateDeviceIsStackedKey): @NO,
-            @(kAudioAggregateDeviceTapAutoStartKey): @YES,
-            @(kAudioAggregateDeviceTapListKey): tapList,
-        } mutableCopy];
-
-        err = AudioHardwareCreateAggregateDevice ((__bridge CFDictionaryRef) aggDesc, &shareAggregate);
-
-        if (err != noErr || shareAggregate == kAudioObjectUnknown
-            || streamCount (shareAggregate, kAudioObjectPropertyScopeInput) == 0)
-        {
-            // Fallback: clock it from the output device, as the Power route does.
-            if (shareAggregate != kAudioObjectUnknown)
-                AudioHardwareDestroyAggregateDevice (shareAggregate);
-            shareAggregate = kAudioObjectUnknown;
-
-            bool fallback = false;
-            shareOutput = resolveOutput (fallback);
-            NSString* outputUID = getString (shareOutput, kAudioDevicePropertyDeviceUID);
-            if (outputUID == nil)
-                return failShare ("Sharing: couldn't create the device (error " + std::to_string ((int) err) + ").");
-
-            aggDesc[@(kAudioAggregateDeviceMainSubDeviceKey)] = outputUID;
-            aggDesc[@(kAudioAggregateDeviceSubDeviceListKey)] = @[ @{ @(kAudioSubDeviceUIDKey): outputUID } ];
-            aggDesc[@(kAudioAggregateDeviceTapListKey)] =
-                @[ @{ @(kAudioSubTapUIDKey): tapUID, @(kAudioSubTapDriftCompensationKey): @YES } ];
-            shareUsesOutput = true;
-
-            err = AudioHardwareCreateAggregateDevice ((__bridge CFDictionaryRef) aggDesc, &shareAggregate);
-            if (err != noErr || shareAggregate == kAudioObjectUnknown)
-            {
-                shareAggregate = kAudioObjectUnknown;
-                return failShare ("Sharing: couldn't create the device (error " + std::to_string ((int) err) + ").");
-            }
-        }
-
-        shareStatusText = std::string ("Sharing ")
-                        + (config.source == Source::wholeSystem ? "the whole system" : "the selected apps")
-                        + " as the input device “Undertow Rack”.";
-    }
-
-    void teardownShare()
-    {
-        if (shareAggregate != kAudioObjectUnknown)
-            AudioHardwareDestroyAggregateDevice (shareAggregate);
-        shareAggregate = kAudioObjectUnknown;
-
-        if (shareTap != kAudioObjectUnknown)
-            AudioHardwareDestroyProcessTap (shareTap);
-        shareTap = kAudioObjectUnknown;
+        const int live = (int) std::count (states.begin(), states.end(), SourceState::live);
+        statusText = std::to_string (live) + (live == 1 ? " channel" : " channels") + " \xe2\x86\x92 "
+                   + str (outputName) + " \xc2\xb7 " + formatRate (rate)
+                   + (fallback ? " (chosen output not found; using default)" : "")
+                   + (recordActive ? " \xc2\xb7 recording to " + str (getString (record, kAudioObjectPropertyName)) : "")
+                   + recordNote;
     }
 
     void teardown()
     {
         running = false;
+        recordActive = false;
 
-        if (listenedDevice != kAudioObjectUnknown)
-        {
+        for (auto dev : listenedDevices)
             for (auto sel : deviceSelectors)
             {
                 auto a = addr (sel);
-                AudioObjectRemovePropertyListenerBlock (listenedDevice, &a, dispatch_get_main_queue(), deviceListener);
+                AudioObjectRemovePropertyListenerBlock (dev, &a, dispatch_get_main_queue(), deviceListener);
             }
-            listenedDevice = kAudioObjectUnknown;
-        }
+        listenedDevices.clear();
 
         if (aggregate != kAudioObjectUnknown && procID != nullptr)
         {
@@ -733,9 +827,11 @@ private:
             AudioHardwareDestroyAggregateDevice (aggregate);
         aggregate = kAudioObjectUnknown;
 
-        if (tap != kAudioObjectUnknown)
+        for (auto tap : taps)
             AudioHardwareDestroyProcessTap (tap);
-        tap = kAudioObjectUnknown;
+        taps.clear();
+        numTaps = 0;
+        activeSources = 0;
 
         if (prepared)
             callback.released();
@@ -751,6 +847,45 @@ private:
         return noErr;
     }
 
+    static int framesIn (const AudioBuffer& b) noexcept
+    {
+        return (int) (b.mDataByteSize / (sizeof (float) * std::max<UInt32> (1, b.mNumberChannels)));
+    }
+
+    static void read (const AudioBufferList* list, ChanRef ref, int offset, int n, float* dest) noexcept
+    {
+        if (list == nullptr || ref.buffer < 0 || ref.buffer >= (int) list->mNumberBuffers)
+        {
+            std::fill (dest, dest + n, 0.0f);
+            return;
+        }
+        const auto& b = list->mBuffers[ref.buffer];
+        const auto* data = static_cast<const float*> (b.mData);
+        const int ch = (int) std::max<UInt32> (1, b.mNumberChannels);
+        const int avail = framesIn (b);
+        if (data == nullptr || ref.channel >= ch)
+        {
+            std::fill (dest, dest + n, 0.0f);
+            return;
+        }
+        for (int i = 0; i < n; ++i)
+            dest[i] = offset + i < avail ? data[(offset + i) * ch + ref.channel] : 0.0f;
+    }
+
+    static void write (AudioBufferList* list, ChanRef ref, int offset, int n, const float* src) noexcept
+    {
+        if (list == nullptr || ref.buffer < 0 || ref.buffer >= (int) list->mNumberBuffers)
+            return;
+        auto& b = list->mBuffers[ref.buffer];
+        auto* data = static_cast<float*> (b.mData);
+        const int ch = (int) std::max<UInt32> (1, b.mNumberChannels);
+        const int avail = framesIn (b);
+        if (data == nullptr || ref.channel >= ch)
+            return;
+        for (int i = 0; i < n && offset + i < avail; ++i)
+            data[(offset + i) * ch + ref.channel] = src[i];
+    }
+
     void process (const AudioBufferList* in, AudioBufferList* out) noexcept
     {
         if (out == nullptr || out->mNumberBuffers == 0)
@@ -760,125 +895,107 @@ private:
             if (out->mBuffers[b].mData != nullptr)
                 std::memset (out->mBuffers[b].mData, 0, out->mBuffers[b].mDataByteSize);
 
-        const auto& first = out->mBuffers[0];
-        const int frames = (int) (first.mDataByteSize / (sizeof (float) * std::max<UInt32> (1, first.mNumberChannels)));
+        int frames = 0;
+        for (UInt32 b = 0; b < out->mNumberBuffers; ++b)
+            frames = std::max (frames, framesIn (out->mBuffers[b]));
+
+        // If the layout isn't what we worked out, only trust the taps (always last) and the
+        // first output buffer.
+        const int inBuffers = in != nullptr ? (int) in->mNumberBuffers : 0;
+        const bool inLayoutOk = inBuffers == deviceInBuffers + numTaps;
+        const bool outLayoutOk = (int) out->mNumberBuffers == expectedOutBuffers;
+        const int tapBase = inBuffers - numTaps;
+
+        Block block;
+        block.numSources = activeSources;
+        block.sourceL = srcL;
+        block.sourceR = srcR;
+        block.mainL = outMainL;
+        block.mainR = outMainR;
+        block.recordL = recordActive && outLayoutOk ? outRecL : nullptr;
+        block.recordR = recordActive && outLayoutOk ? outRecR : nullptr;
 
         for (int offset = 0; offset < frames; offset += chunk)
         {
             const int n = std::min (chunk, frames - offset);
-            readTap (in, offset, n);
-            callback.render (left.data(), right.data(), n);
-            writeOutput (out, offset, n);
-        }
-    }
+            block.numFrames = n;
 
-    void readTap (const AudioBufferList* in, int offset, int n) noexcept
-    {
-        std::fill (left.begin(), left.begin() + n, 0.0f);
-        std::fill (right.begin(), right.begin() + n, 0.0f);
-
-        if (in == nullptr || in->mNumberBuffers <= tapBufferIndex)
-            return;
-
-        const auto& b = in->mBuffers[tapBufferIndex];
-        const auto* data = static_cast<const float*> (b.mData);
-        const int ch = (int) std::max<UInt32> (1, b.mNumberChannels);
-        const int avail = (int) (b.mDataByteSize / (sizeof (float) * (UInt32) ch));
-        if (data == nullptr)
-            return;
-
-        const float* second = nullptr; // tap delivered as two mono buffers
-        int secondAvail = 0;
-        if (ch == 1 && in->mNumberBuffers > tapBufferIndex + 1)
-        {
-            const auto& b2 = in->mBuffers[tapBufferIndex + 1];
-            second = static_cast<const float*> (b2.mData);
-            secondAvail = (int) (b2.mDataByteSize / (sizeof (float) * std::max<UInt32> (1, b2.mNumberChannels)));
-        }
-
-        for (int i = 0; i < n; ++i)
-        {
-            const int idx = offset + i;
-            if (idx >= avail)
-                break;
-            if (ch >= 2)
+            for (int i = 0; i < activeSources; ++i)
             {
-                left[(size_t) i] = data[idx * ch];
-                right[(size_t) i] = data[idx * ch + 1];
-            }
-            else
-            {
-                left[(size_t) i] = data[idx];
-                right[(size_t) i] = (second != nullptr && idx < secondAvail) ? second[idx] : data[idx];
-            }
-        }
-    }
-
-    void writeOutput (AudioBufferList* out, int offset, int n) noexcept
-    {
-        auto& b0 = out->mBuffers[0];
-        auto* d0 = static_cast<float*> (b0.mData);
-        const int ch0 = (int) std::max<UInt32> (1, b0.mNumberChannels);
-        const int avail0 = (int) (b0.mDataByteSize / (sizeof (float) * (UInt32) ch0));
-        if (d0 == nullptr)
-            return;
-
-        float* d1 = nullptr; // right channel in a second mono buffer
-        int avail1 = 0;
-        if (ch0 == 1 && out->mNumberBuffers > 1)
-        {
-            auto& b1 = out->mBuffers[1];
-            d1 = static_cast<float*> (b1.mData);
-            avail1 = (int) (b1.mDataByteSize / (sizeof (float) * std::max<UInt32> (1, b1.mNumberChannels)));
-            if (b1.mNumberChannels > 1)
-                d1 = nullptr; // unexpected layout: keep it simple, left only
-        }
-
-        for (int i = 0; i < n; ++i)
-        {
-            const int idx = offset + i;
-            if (idx < avail0)
-            {
-                if (ch0 >= 2)
+                const int t = tapForSource[(size_t) i];
+                if (t >= 0 && tapBase >= 0)
                 {
-                    d0[idx * ch0] = left[(size_t) i];
-                    d0[idx * ch0 + 1] = right[(size_t) i];
+                    const int buffer = tapBase + t;
+                    const bool stereoBuffer = buffer < inBuffers && in->mBuffers[buffer].mNumberChannels >= 2;
+                    read (in, { buffer, 0 }, offset, n, srcL[i]);
+                    read (in, { buffer, stereoBuffer ? 1 : 0 }, offset, n, srcR[i]);
+                }
+                else if (inLayoutOk && inRefL[i].buffer >= 0)
+                {
+                    read (in, inRefL[i], offset, n, srcL[i]);
+                    read (in, inRefR[i], offset, n, srcR[i]);
                 }
                 else
                 {
-                    d0[idx] = d1 != nullptr ? left[(size_t) i] : 0.5f * (left[(size_t) i] + right[(size_t) i]);
+                    std::fill (srcL[i], srcL[i] + n, 0.0f);
+                    std::fill (srcR[i], srcR[i] + n, 0.0f);
                 }
             }
-            if (d1 != nullptr && idx < avail1)
-                d1[idx] = right[(size_t) i];
+
+            std::fill (outMainL, outMainL + n, 0.0f);
+            std::fill (outMainR, outMainR + n, 0.0f);
+            std::fill (outRecL, outRecL + n, 0.0f);
+            std::fill (outRecR, outRecR + n, 0.0f);
+
+            callback.render (block);
+
+            if (outLayoutOk && mainRefR.buffer >= 0)
+            {
+                write (out, mainRefL, offset, n, outMainL);
+                write (out, mainRefR, offset, n, outMainR);
+            }
+            else
+            {
+                // Mono or unexpected output: a mono fold-down on the first channel
+                for (int i = 0; i < n; ++i)
+                    outMainL[i] = 0.5f * (outMainL[i] + outMainR[i]);
+                write (out, outLayoutOk ? mainRefL : ChanRef { 0, 0 }, offset, n, outMainL);
+            }
+
+            if (block.recordL != nullptr)
+            {
+                write (out, recRefL, offset, n, outRecL);
+                write (out, recRefR.buffer >= 0 ? recRefR : recRefL, offset, n, outRecR);
+            }
         }
     }
 
     //==========================================================================
-    static constexpr int maxScratch = 4096;
-
     RenderCallback& callback;
     Config config;
     std::string statusText = "Off";
-    bool running = false, prepared = false;
-    bool checkPending = false, pendingForce = false;
+    std::vector<SourceState> states;
+    bool running = false, prepared = false, recordActive = false;
+    bool checkPending = false, pendingDeviceEvent = false;
 
-    AudioObjectID tap = kAudioObjectUnknown, aggregate = kAudioObjectUnknown;
-    AudioObjectID builtOutput = kAudioObjectUnknown, listenedDevice = kAudioObjectUnknown;
+    std::vector<AudioObjectID> taps;
+    AudioObjectID aggregate = kAudioObjectUnknown;
+    AudioObjectID builtOutput = kAudioObjectUnknown, builtRecord = kAudioObjectUnknown, builtInput = kAudioObjectUnknown;
+    std::vector<AudioObjectID> listenedDevices;
     Float64 builtRate = 0;
-    std::set<AudioObjectID> builtProcesses;
-
-    AudioObjectID shareTap = kAudioObjectUnknown, shareAggregate = kAudioObjectUnknown;
-    AudioObjectID shareOutput = kAudioObjectUnknown;
-    bool shareUsesOutput = false;
-    std::set<AudioObjectID> shareProcesses;
-    std::string shareStatusText;
+    std::set<AudioObjectID> builtAppProcesses;
     AudioDeviceIOProcID procID = nullptr;
 
     // Read on the audio thread; only changed while audio is stopped
     int chunk = 512;
-    UInt32 tapBufferIndex = 0;
-    std::vector<float> left, right;
+    int activeSources = 0, numTaps = 0, deviceInBuffers = 0, expectedOutBuffers = 0;
+    std::vector<int> tapForSource;
+    ChanRef inRefL[maxSources], inRefR[maxSources];
+    ChanRef mainRefL, mainRefR, recRefL, recRefR;
+    std::vector<float> scratch;
+    float* srcL[maxSources] = {};
+    float* srcR[maxSources] = {};
+    float *outMainL = nullptr, *outMainR = nullptr, *outRecL = nullptr, *outRecR = nullptr;
 
     std::shared_ptr<MacEngine*> alive = std::make_shared<MacEngine*> (this);
     AudioObjectPropertyListenerBlock systemListener = nil, deviceListener = nil;

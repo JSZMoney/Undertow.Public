@@ -1,10 +1,10 @@
 cmake_minimum_required(VERSION 3.22)
 
-# Undertow Rack: a small app that runs AU/VST3 effects on the Mac's own audio.
+# Undertow Rack: a Console-style mixer for the Mac's own audio (apps + inputs) with AU/VST3 inserts.
 # Mac: universal binary, and 14.2 is the first macOS with Core Audio process taps.
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "")
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.2" CACHE STRING "")
-project(UndertowRack VERSION 1.0.0 LANGUAGES C CXX)
+project(UndertowRack VERSION 2.0.0 LANGUAGES C CXX)
 
 if(APPLE)
     enable_language(OBJCXX)
@@ -33,12 +33,14 @@ juce_add_gui_app(UndertowRack
     BUNDLE_ID com.undertowaudio.rack
     VERSION ${PROJECT_VERSION}
     ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Resources/icon.png"
-    # Shown by macOS the first time the app asks to hear system audio.
+    # Shown by macOS the first time the app asks to hear system audio / use the mic.
     PLIST_TO_MERGE [[
 <plist>
   <dict>
     <key>NSAudioCaptureUsageDescription</key>
     <string>Undertow Rack runs your Mac's audio through your chosen plug-ins.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Undertow Rack puts your microphone and audio inputs on mixer channels.</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.2</string>
   </dict>
@@ -48,8 +50,10 @@ juce_add_gui_app(UndertowRack
 target_sources(UndertowRack PRIVATE
     Source/Main.cpp
     Source/MainComponent.cpp
+    Source/Mixer.cpp
+    Source/PluginChain.cpp
     Source/PluginScanner.cpp
-    Source/Rack.cpp)
+    Source/Strips.cpp)
 
 if(APPLE)
     target_sources(UndertowRack PRIVATE Source/SystemAudio_mac.mm)

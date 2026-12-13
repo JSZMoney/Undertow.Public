@@ -1,15 +1,11 @@
 #include "MainComponent.h"
 #include "PluginScanner.h"
 
+using ui::utf8;
+namespace colours = ui::colours;
+
 namespace
 {
-juce::String utf8 (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
-
-const juce::Colour accent { 0xff3fb8af };
-const juce::Colour panel { 0xff1e2226 };
-const juce::Colour background { 0xff15181b };
-const juce::Colour dimText { 0xff9aa3ab };
-
 juce::File appDataFolder()
 {
     auto dir = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
@@ -26,7 +22,7 @@ class ToolWindow final : public juce::DocumentWindow
 {
 public:
     ToolWindow (const juce::String& name, juce::Component* content, bool resizable, std::function<void()> onClose)
-        : DocumentWindow (name, background, DocumentWindow::closeButton | DocumentWindow::minimiseButton),
+        : DocumentWindow (name, colours::background, DocumentWindow::closeButton | DocumentWindow::minimiseButton),
           closeHandler (std::move (onClose))
     {
         setUsingNativeTitleBar (true);
@@ -45,159 +41,134 @@ public:
 private:
     std::function<void()> closeHandler;
 };
+
+juce::String stateText (sysaudio::SourceState s)
+{
+    switch (s)
+    {
+        case sysaudio::SourceState::live: return "Live";
+        case sysaudio::SourceState::notRunning: return "Not running (or hasn't played audio yet)";
+        case sysaudio::SourceState::unavailable: return "Not available (check the input device)";
+        case sysaudio::SourceState::off: break;
+    }
+    return "Power is off";
+}
+
+constexpr int addAppBase = 100, addOtherApps = 2, addMonoBase = 1000, addStereoBase = 2000;
 } // namespace
 
 //==============================================================================
 MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
 {
-    lookAndFeel.setColourScheme (juce::LookAndFeel_V4::getMidnightColourScheme());
-    lookAndFeel.setColour (juce::ResizableWindow::backgroundColourId, background);
-    lookAndFeel.setColour (juce::ComboBox::backgroundColourId, panel);
-    lookAndFeel.setColour (juce::TextButton::buttonColourId, panel);
-    lookAndFeel.setColour (juce::TextButton::buttonOnColourId, accent.darker (0.3f));
-    lookAndFeel.setColour (juce::ListBox::backgroundColourId, panel);
-    lookAndFeel.setColour (juce::Slider::thumbColourId, accent);
-    lookAndFeel.setColour (juce::Slider::trackColourId, accent.darker (0.5f));
-    lookAndFeel.setColour (juce::PopupMenu::highlightedBackgroundColourId, accent.darker (0.4f));
-    setLookAndFeel (&lookAndFeel);
+    setLookAndFeel (&look);
 
-    // Saved plug-in list and rack
+    // Plug-in list, scanned out of process
     if (auto xml = settings.getXmlValue ("knownPlugins"))
-        rack.knownPlugins.recreateFromXml (*xml);
-    rack.knownPlugins.addChangeListener (this);
-    rack.knownPlugins.setCustomScanner (std::make_unique<scanner::OutOfProcessScanner>());
+        mixer.knownPlugins.recreateFromXml (*xml);
+    mixer.knownPlugins.addChangeListener (this);
+    mixer.knownPlugins.setCustomScanner (std::make_unique<scanner::OutOfProcessScanner>());
 
-    rack.onSlotAboutToChange = [this] (int slot) { closeEditor (slot); };
-    rack.onSlotChanged = [this] (int slot) { refreshSlot (slot); markDirty(); };
+    engine = sysaudio::Engine::create (mixer);
+    engine->onChange = [this] { refreshEngineInfo(); };
 
-    if (auto xml = settings.getXmlValue ("rack"))
-        rack.restoreState (*xml);
+    // Top bar
+    ui::setupToggle (powerButton, colours::accent);
+    powerButton.setTooltip ("On: the mixer takes over the sources on its channels.\nOff: everything plays normally.");
+    powerButton.onClick = [this] { setPower (powerButton.getToggleState()); };
+    addAndMakeVisible (powerButton);
 
-    // Header
-    title.setFont (juce::Font (juce::FontOptions (22.0f, juce::Font::bold)));
-    addAndMakeVisible (title);
+    titleLabel.setFont (juce::Font (juce::FontOptions (17.0f, juce::Font::bold)));
+    titleLabel.setColour (juce::Label::textColourId, colours::text);
+    addAndMakeVisible (titleLabel);
 
-    power.setClickingTogglesState (true);
-    power.setColour (juce::TextButton::buttonOnColourId, accent);
-    power.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
-    power.onClick = [this] { setPower (power.getToggleState()); };
-    addAndMakeVisible (power);
+    statusLabel.setFont (juce::Font (juce::FontOptions (12.5f)));
+    statusLabel.setColour (juce::Label::textColourId, colours::dim);
+    statusLabel.setMinimumHorizontalScale (0.8f);
+    addAndMakeVisible (statusLabel);
 
-    status.setFont (juce::Font (juce::FontOptions (13.0f)));
-    status.setColour (juce::Label::textColourId, dimText);
-    status.setJustificationType (juce::Justification::topLeft);
-    status.setMinimumHorizontalScale (1.0f);
-    addAndMakeVisible (status);
-
-    // Source
-    for (auto* l : { &sourceLabel, &outputLabel, &pluginsLabel, &volumeLabel })
-    {
-        l->setFont (juce::Font (juce::FontOptions (14.0f, juce::Font::bold)));
-        addAndMakeVisible (*l);
-    }
-
-    sourceBox.addItem ("Whole system", 1);
-    sourceBox.addItem ("Selected apps", 2);
-    sourceBox.onChange = [this] {
-        config.source = sourceBox.getSelectedId() == 2 ? sysaudio::Source::selectedApps
-                                                       : sysaudio::Source::wholeSystem;
-        updateSourceView();
-        applyConfig();
-    };
-    addAndMakeVisible (sourceBox);
-
-    appList.setRowHeight (26);
-    appList.setOutlineThickness (0);
-    addChildComponent (appList);
-
-    wholeSystemNote.setText ("Everything you hear goes through the rack. "
-                             "Choose \"Selected apps\" to process only some apps.",
-                             juce::dontSendNotification);
-    wholeSystemNote.setColour (juce::Label::textColourId, dimText);
-    wholeSystemNote.setJustificationType (juce::Justification::topLeft);
-    addChildComponent (wholeSystemNote);
-
-    // Output
-    outputBox.onChange = [this] {
-        const int id = outputBox.getSelectedId();
-        if (id == 1)
-            config.outputUid.clear();
-        else if (id >= 2 && id - 2 < (int) shownOutputs.size())
-            config.outputUid = shownOutputs[(size_t) (id - 2)].uid;
-        applyConfig();
-    };
-    addAndMakeVisible (outputBox);
-
-    // Slots
-    for (int i = 0; i < Rack::numSlots; ++i)
-    {
-        auto& row = slotRows[(size_t) i];
-        row.number.setText (juce::String (i + 1), juce::dontSendNotification);
-        row.number.setJustificationType (juce::Justification::centred);
-        row.number.setColour (juce::Label::textColourId, dimText);
-        row.choose.onClick = [this, i] { showSlotMenu (i); };
-        row.edit.onClick = [this, i] { openEditor (i); };
-        row.bypass.setClickingTogglesState (true);
-        row.bypass.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffc9853a));
-        row.bypass.onClick = [this, i] { rack.setBypassed (i, slotRows[(size_t) i].bypass.getToggleState()); };
-        addAndMakeVisible (row.number);
-        addAndMakeVisible (row.choose);
-        addAndMakeVisible (row.edit);
-        addAndMakeVisible (row.bypass);
-        refreshSlot (i);
-    }
-
-    // Volume
-    volume.setSliderStyle (juce::Slider::LinearHorizontal);
-    volume.setTextBoxStyle (juce::Slider::TextBoxRight, false, 70, 22);
-    volume.setRange (Rack::minGainDb, 6.0, 0.1);
-    volume.setDoubleClickReturnValue (true, 0.0);
-    volume.textFromValueFunction = [] (double v) {
-        return v <= Rack::minGainDb ? juce::String ("Muted") : juce::String (v, 1) + " dB";
-    };
-    volume.valueFromTextFunction = [] (const juce::String& t) { return t.getDoubleValue(); };
-    volume.setValue (rack.getMasterGainDb(), juce::dontSendNotification);
-    volume.updateText();
-    volume.onValueChange = [this] {
-        rack.setMasterGainDb ((float) volume.getValue());
-        markDirty();
-    };
-    addAndMakeVisible (volume);
-
-    shareToggle.setColour (juce::ToggleButton::tickColourId, accent);
-    shareToggle.onClick = [this] {
-        config.share = shareToggle.getToggleState();
-        applyConfig();
-    };
-    addAndMakeVisible (shareToggle);
-
-    shareStatus.setFont (juce::Font (juce::FontOptions (12.0f)));
-    shareStatus.setColour (juce::Label::textColourId, dimText);
-    addAndMakeVisible (shareStatus);
-
+    sessionButton.onClick = [this] { showSessionMenu(); };
+    addAndMakeVisible (sessionButton);
     scanButton.onClick = [this] { showScanner(); };
+    scanButton.setTooltip ("Scan for AU and VST3 plug-ins");
     addAndMakeVisible (scanButton);
 
-    // Engine, with the saved settings
-    config.power = settings.getBoolValue ("power", false);
-    config.source = settings.getIntValue ("source", 0) == 1 ? sysaudio::Source::selectedApps
-                                                             : sysaudio::Source::wholeSystem;
-    config.outputUid = settings.getValue ("output").toStdString();
-    config.share = settings.getBoolValue ("share", false);
-    for (auto& id : juce::StringArray::fromLines (settings.getValue ("apps")))
-        if (id.isNotEmpty())
-            config.selectedApps.push_back (id.toStdString());
+    // Channels
+    channelView.setViewedComponent (&channelArea, false);
+    channelView.setScrollBarsShown (false, true);
+    channelView.setScrollBarThickness (10);
+    addAndMakeVisible (channelView);
 
-    engine = sysaudio::Engine::create (rack);
-    engine->onChange = [this] { refreshFromEngine(); };
+    addButton.setTooltip ("Add a channel: an app, all other apps, or a hardware input");
+    addButton.setColour (juce::TextButton::buttonColourId, colours::strip);
+    addButton.onClick = [this] { showAddMenu(); };
+    channelArea.addAndMakeVisible (addButton);
 
-    power.setToggleState (config.power, juce::dontSendNotification);
-    shareToggle.setToggleState (config.share, juce::dontSendNotification);
-    sourceBox.setSelectedId (config.source == sysaudio::Source::selectedApps ? 2 : 1, juce::dontSendNotification);
-    engine->setConfig (config);
-    refreshFromEngine();
-    updateSourceView();
-    startTimer (1000);
+    for (int k = 0; k < Mixer::numAux; ++k)
+    {
+        auxStrips[(size_t) k] = std::make_unique<ui::AuxStrip> (mixer.getAux (k), *this);
+        auxStrips[(size_t) k]->onChanged = [this] { markDirty(); };
+        wireChain (*mixer.getAux (k).chain);
+        addAndMakeVisible (*auxStrips[(size_t) k]);
+    }
+
+    monitor.onChanged = [this] { markDirty(); };
+    monitor.outputBox.onChange = [this] {
+        const int id = monitor.outputBox.getSelectedId();
+        if (id == 1)
+            mixer.outputUid.clear();
+        else if (id >= 2 && id - 2 < (int) shownOutputs.size())
+            mixer.outputUid = shownOutputs[(size_t) (id - 2)].uid;
+        applyEngineConfig();
+        markDirty();
+    };
+    monitor.recordBox.onChange = [this] {
+        const int id = monitor.recordBox.getSelectedId();
+        if (id == 1)
+            mixer.recordUid.clear();
+        else if (id >= 2 && id - 2 < (int) shownOutputs.size())
+            mixer.recordUid = shownOutputs[(size_t) (id - 2)].uid;
+        applyEngineConfig();
+        markDirty();
+    };
+    monitor.inputBox.onChange = [this] {
+        const int id = monitor.inputBox.getSelectedId();
+        if (id == 1)
+            mixer.inputUid.clear();
+        else if (id >= 2 && id - 2 < (int) shownInputs.size())
+            mixer.inputUid = shownInputs[(size_t) (id - 2)].uid;
+        applyEngineConfig();
+        markDirty();
+    };
+    addAndMakeVisible (monitor);
+
+    // Restore the last session (or carry over the old single-rack settings)
+    mixer.onStructureChanged = [this] {
+        rebuildStrips();
+        applyEngineConfig();
+        markDirty();
+    };
+
+    sessionName = settings.getValue ("session");
+    if (auto xml = settings.getXmlValue ("mixer"))
+        mixer.restoreState (*xml);
+    else if (settings.containsKey ("rack"))
+        migrateOldSettings();
+    else
+        createDefaultSession();
+
+    monitor.refreshControls();
+    for (auto& a : auxStrips)
+        a->refreshControls();
+    updateSessionButton();
+
+    power = settings.getBoolValue ("power", false);
+    powerButton.setToggleState (power, juce::dontSendNotification);
+    rebuildStrips();
+    applyEngineConfig();
+    dirty = false;
+
+    setSize (preferredWidth(), 790);
+    startTimerHz (30);
 }
 
 MainComponent::~MainComponent()
@@ -205,283 +176,421 @@ MainComponent::~MainComponent()
     stopTimer();
     saveSettings();
 
-    engine.reset(); // stops the tap: normal audio comes back
-    rack.knownPlugins.removeChangeListener (this);
-    rack.onSlotAboutToChange = nullptr;
-    rack.onSlotChanged = nullptr;
-    for (auto& w : editorWindows)
-        w.reset();
+    engine.reset(); // stops the taps: normal audio comes back
+    mixer.onStructureChanged = nullptr;
+    mixer.knownPlugins.removeChangeListener (this);
+    closeAllEditors();
     scannerWindow.reset();
+    textDialog.reset();
+    strips.clear();
     setLookAndFeel (nullptr);
 }
 
 //==============================================================================
 void MainComponent::paint (juce::Graphics& g)
 {
-    g.fillAll (background);
-    g.setColour (panel.brighter (0.08f));
-    g.drawHorizontalLine (pluginsLabel.getY() - 8, 16.0f, (float) getWidth() - 16.0f);
+    g.fillAll (colours::background);
+    g.setColour (colours::strip);
+    g.fillRect (getLocalBounds().removeFromTop (topBarHeight));
+    g.setColour (colours::stripEdge);
+    g.drawHorizontalLine (topBarHeight - 1, 0.0f, (float) getWidth());
+}
+
+int MainComponent::preferredWidth() const
+{
+    const int channelsWidth = juce::jmax (2, (int) strips.size()) * ui::ChannelStrip::width + addColumnWidth;
+    const int want = 16 + channelsWidth + 10 + Mixer::numAux * ui::ChannelStrip::width + 6 + ui::MonitorPanel::width;
+    const auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay();
+    const int maxW = display != nullptr ? display->userArea.getWidth() - 40 : 1600;
+    return juce::jlimit (900, juce::jmax (900, maxW), want);
 }
 
 void MainComponent::resized()
 {
-    auto area = getLocalBounds().reduced (16);
+    auto r = getLocalBounds();
+    auto bar = r.removeFromTop (topBarHeight).reduced (10, 8);
+    powerButton.setBounds (bar.removeFromLeft (84));
+    bar.removeFromLeft (12);
+    titleLabel.setBounds (bar.removeFromLeft (150));
+    scanButton.setBounds (bar.removeFromRight (96));
+    bar.removeFromRight (8);
+    sessionButton.setBounds (bar.removeFromRight (200));
+    bar.removeFromRight (12);
+    statusLabel.setBounds (bar);
 
-    auto header = area.removeFromTop (36);
-    power.setBounds (header.removeFromRight (90).reduced (0, 2));
-    title.setBounds (header);
+    r = r.reduced (8, 8);
+    monitor.setBounds (r.removeFromRight (ui::MonitorPanel::width));
+    r.removeFromRight (6);
+    for (int k = Mixer::numAux - 1; k >= 0; --k)
+        auxStrips[(size_t) k]->setBounds (r.removeFromRight (ui::ChannelStrip::width).withTrimmedBottom (10));
+    r.removeFromRight (10);
+    channelView.setBounds (r);
 
-    status.setBounds (area.removeFromTop (40));
-    area.removeFromTop (6);
-
-    auto row = area.removeFromTop (28);
-    sourceLabel.setBounds (row.removeFromLeft (70));
-    sourceBox.setBounds (row);
-    area.removeFromTop (8);
-
-    auto listArea = area.removeFromTop (appList.isVisible() ? appListHeight : wholeNoteHeight);
-    appList.setBounds (listArea);
-    wholeSystemNote.setBounds (listArea.withHeight (50));
-    area.removeFromTop (10);
-
-    row = area.removeFromTop (28);
-    outputLabel.setBounds (row.removeFromLeft (70));
-    outputBox.setBounds (row);
-    area.removeFromTop (8);
-
-    auto shareArea = area.removeFromTop (shareHeight - 8);
-    shareToggle.setBounds (shareArea.removeFromTop (24));
-    shareStatus.setBounds (shareArea.withTrimmedLeft (26));
-    area.removeFromTop (16);
-
-    pluginsLabel.setBounds (area.removeFromTop (24));
-    area.removeFromTop (4);
-
-    for (auto& r : slotRows)
+    const int h = r.getHeight() - 10;
+    int x = 0;
+    for (auto& s : strips)
     {
-        auto line = area.removeFromTop (32);
-        r.number.setBounds (line.removeFromLeft (28));
-        r.bypass.setBounds (line.removeFromRight (70));
-        line.removeFromRight (6);
-        r.edit.setBounds (line.removeFromRight (56));
-        line.removeFromRight (6);
-        r.choose.setBounds (line);
-        area.removeFromTop (6);
+        s->setBounds (x, 0, ui::ChannelStrip::width, h);
+        x += ui::ChannelStrip::width;
     }
-
-    area.removeFromTop (8);
-    row = area.removeFromTop (28);
-    volumeLabel.setBounds (row.removeFromLeft (70));
-    volume.setBounds (row);
-
-    area.removeFromTop (12);
-    scanButton.setBounds (area.removeFromTop (28).removeFromLeft (180));
+    addButton.setBounds (x + 4, 0, addColumnWidth - 8, h);
+    channelArea.setSize (x + addColumnWidth, h);
 }
 
 //==============================================================================
-void MainComponent::updateSourceView()
-{
-    const bool apps = config.source == sysaudio::Source::selectedApps;
-    appList.setVisible (apps);
-    wholeSystemNote.setVisible (! apps);
-    setSize (500, (apps ? 600 : 600 - appListHeight + wholeNoteHeight) + shareHeight);
-    resized();
-}
-
 void MainComponent::setPower (bool on)
 {
-    config.power = on;
-    applyConfig();
-}
-
-void MainComponent::applyConfig()
-{
-    engine->setConfig (config);
+    power = on;
+    powerButton.setToggleState (on, juce::dontSendNotification);
+    applyEngineConfig();
     markDirty();
-    refreshFromEngine();
 }
 
-void MainComponent::refreshFromEngine()
+void MainComponent::applyEngineConfig()
+{
+    if (engine == nullptr)
+        return;
+    sysaudio::Config c;
+    c.power = power;
+    c.sources = mixer.sources();
+    c.outputUid = mixer.outputUid;
+    c.recordUid = mixer.recordUid;
+    c.inputUid = mixer.inputUid;
+    engine->setConfig (c);
+    refreshEngineInfo();
+}
+
+void MainComponent::refreshEngineInfo()
 {
     if (engine == nullptr)
         return;
 
-    status.setText (utf8 (engine->status()), juce::dontSendNotification);
-    shareStatus.setText (config.share ? utf8 (engine->shareStatus())
-                                      : juce::String ("Off. Turn on to get an \"Undertow Rack\" input in OBS, Discord, Audition..."),
-                         juce::dontSendNotification);
-    shareStatus.setColour (juce::Label::textColourId,
-                           config.share && engine->shareStatus().rfind ("Sharing the", 0) == 0 ? accent : dimText);
-    power.setButtonText (config.power ? "Power On" : "Power Off");
-    status.setColour (juce::Label::textColourId, engine->isRunning() ? accent : dimText);
-    refreshOutputs();
-    refreshApps();
-}
+    statusLabel.setText (utf8 (engine->status()), juce::dontSendNotification);
+    statusLabel.setColour (juce::Label::textColourId, engine->isRunning() ? colours::accent : colours::dim);
 
-void MainComponent::refreshOutputs()
-{
-    auto devices = engine->outputDevices();
-    auto defaultName = engine->defaultOutputName();
-
-    const bool same = defaultName == shownDefaultName && devices.size() == shownOutputs.size()
-                   && std::equal (devices.begin(), devices.end(), shownOutputs.begin(),
-                                  [] (auto& a, auto& b) { return a.uid == b.uid && a.name == b.name; });
-    if (same && outputBox.getNumItems() > 0)
-        return;
-
-    shownOutputs = std::move (devices);
-    shownDefaultName = defaultName;
-
-    outputBox.clear (juce::dontSendNotification);
-    outputBox.addItem ("System default" + (defaultName.empty() ? juce::String() : " (" + utf8 (defaultName) + ")"), 1);
-    outputBox.addSeparator();
-
-    int selected = 1;
-    for (size_t i = 0; i < shownOutputs.size(); ++i)
+    for (int i = 0; i < (int) strips.size(); ++i)
     {
-        outputBox.addItem (utf8 (shownOutputs[i].name), (int) i + 2);
-        if (shownOutputs[i].uid == config.outputUid)
-            selected = (int) i + 2;
+        const auto st = engine->sourceState (i);
+        strips[(size_t) i]->setState (st, strips[(size_t) i]->channel.name + ": " + stateText (st)
+                                              + "\nClick for channel options");
     }
 
-    if (! config.outputUid.empty() && selected == 1) // remembered device is unplugged
-    {
-        outputBox.addItem ("(missing device)", 1000);
-        outputBox.setItemEnabled (1000, false);
-        selected = 1000;
-    }
-    outputBox.setSelectedId (selected, juce::dontSendNotification);
+    juce::String rec;
+    if (mixer.recordUid.empty())
+        rec = "Pick a loopback device (e.g. Serato Virtual Audio), then choose it as the input in Audition, OBS...";
+    else if (engine->isRecording())
+        rec = "Sending the record bus. Rec-enabled channels go here, pre-fader.";
+    else
+        rec = power ? "Record device not available." : "Turn Power on to send the record bus.";
+    monitor.recordStatus.setText (rec, juce::dontSendNotification);
+
+    refreshDevices();
 }
 
-void MainComponent::refreshApps()
+void MainComponent::refreshDevices()
 {
-    apps = engine->audioApps();
-    appList.updateContent();
-    appList.repaint();
-}
+    auto outs = engine->outputDevices();
+    auto ins = engine->inputDevices();
+    auto defOut = engine->defaultOutputName();
+    auto defIn = engine->defaultInput().name;
 
-//==============================================================================
-int MainComponent::getNumRows()
-{
-    return juce::jmax (1, (int) apps.size());
-}
+    auto same = [] (const std::vector<sysaudio::Device>& a, const std::vector<sysaudio::Device>& b) {
+        return a.size() == b.size() && std::equal (a.begin(), a.end(), b.begin(), [] (auto& x, auto& y) {
+                   return x.uid == y.uid && x.name == y.name;
+               });
+    };
 
-void MainComponent::paintListBoxItem (int row, juce::Graphics& g, int width, int height, bool)
-{
-    if (apps.empty())
-    {
-        if (row == 0)
+    const bool unchanged = same (outs, shownOutputs) && same (ins, shownInputs) && defOut == shownDefaultOut
+                        && defIn == shownDefaultIn && monitor.outputBox.getNumItems() > 0;
+
+    auto select = [] (juce::ComboBox& box, const std::vector<sysaudio::Device>& list, const std::string& uid) {
+        int id = 1;
+        for (size_t i = 0; i < list.size(); ++i)
+            if (list[i].uid == uid)
+                id = (int) i + 2;
+        if (! uid.empty() && id == 1)
         {
-            g.setColour (dimText);
-            g.setFont (juce::FontOptions (13.0f));
-            g.drawText ("No apps are using audio yet. Start playback in an app and it appears here.",
-                        10, 0, width - 20, height, juce::Justification::centredLeft, true);
+            if (box.indexOfItemId (1000) < 0)
+                box.addItem ("(not connected)", 1000);
+            box.setItemEnabled (1000, false);
+            id = 1000;
         }
-        return;
-    }
+        box.setSelectedId (id, juce::dontSendNotification);
+    };
 
-    if (! juce::isPositiveAndBelow (row, (int) apps.size()))
-        return;
-
-    auto& app = apps[(size_t) row];
-    const bool ticked = std::find (config.selectedApps.begin(), config.selectedApps.end(), app.id)
-                     != config.selectedApps.end();
-
-    juce::Rectangle<float> box (10.0f, (float) height * 0.5f - 7.0f, 14.0f, 14.0f);
-    g.setColour (ticked ? accent : dimText);
-    if (ticked)
+    if (! unchanged)
     {
-        g.fillRoundedRectangle (box, 3.0f);
-        juce::Path tick;
-        tick.startNewSubPath (box.getX() + 3.0f, box.getCentreY());
-        tick.lineTo (box.getX() + 6.0f, box.getBottom() - 3.5f);
-        tick.lineTo (box.getRight() - 3.0f, box.getY() + 3.5f);
-        g.setColour (juce::Colours::black);
-        g.strokePath (tick, juce::PathStrokeType (2.0f));
+        shownOutputs = std::move (outs);
+        shownInputs = std::move (ins);
+        shownDefaultOut = defOut;
+        shownDefaultIn = defIn;
+
+        auto fill = [] (juce::ComboBox& box, const juce::String& first, const std::vector<sysaudio::Device>& list) {
+            box.clear (juce::dontSendNotification);
+            box.addItem (first, 1);
+            box.addSeparator();
+            for (size_t i = 0; i < list.size(); ++i)
+                box.addItem (utf8 (list[i].name), (int) i + 2);
+        };
+        fill (monitor.outputBox, "System default (" + utf8 (defOut) + ")", shownOutputs);
+        fill (monitor.recordBox, "None", shownOutputs);
+        fill (monitor.inputBox, "System default (" + utf8 (defIn) + ")", shownInputs);
     }
-    else
-    {
-        g.drawRoundedRectangle (box, 3.0f, 1.2f);
-    }
 
-    g.setColour (app.running ? juce::Colours::white : dimText);
-    g.setFont (juce::FontOptions (14.0f));
-    g.drawText (utf8 (app.name), 34, 0, width - 140, height, juce::Justification::centredLeft, true);
-
-    g.setFont (juce::FontOptions (12.0f));
-    if (app.playing)
-    {
-        g.setColour (accent);
-        g.drawText ("playing", width - 100, 0, 90, height, juce::Justification::centredRight);
-    }
-    else if (! app.running)
-    {
-        g.setColour (dimText);
-        g.drawText ("not running", width - 100, 0, 90, height, juce::Justification::centredRight);
-    }
-}
-
-void MainComponent::listBoxItemClicked (int row, const juce::MouseEvent&)
-{
-    if (! juce::isPositiveAndBelow (row, (int) apps.size()))
-        return;
-
-    const auto& id = apps[(size_t) row].id;
-    auto& sel = config.selectedApps;
-    if (auto it = std::find (sel.begin(), sel.end(), id); it != sel.end())
-        sel.erase (it);
-    else
-        sel.push_back (id);
-
-    applyConfig();
+    select (monitor.outputBox, shownOutputs, mixer.outputUid);
+    select (monitor.recordBox, shownOutputs, mixer.recordUid);
+    select (monitor.inputBox, shownInputs, mixer.inputUid);
 }
 
 //==============================================================================
-void MainComponent::refreshSlot (int slot)
+void MainComponent::wireChain (PluginChain& chain)
 {
-    auto& row = slotRows[(size_t) slot];
-    auto* plugin = rack.getPlugin (slot);
-
-    juce::String text;
-    if (rack.isLoading (slot))
-        text = "Loading " + rack.getLoadingName (slot) + "...";
-    else if (plugin != nullptr)
-        text = plugin->getName();
-    else
-        text = "(empty) - click to choose";
-
-    row.choose.setButtonText (text);
-    row.edit.setEnabled (plugin != nullptr);
-    row.bypass.setEnabled (plugin != nullptr);
-    row.bypass.setToggleState (rack.isBypassed (slot), juce::dontSendNotification);
+    auto* c = &chain;
+    chain.onSlotAboutToChange = [this, c] (int slot) { closeEditor (c, slot); };
+    chain.onSlotChanged = [this] (int) {
+        refreshAllSlots();
+        markDirty();
+    };
 }
 
-void MainComponent::showSlotMenu (int slot)
+void MainComponent::rebuildStrips()
 {
-    const auto types = rack.knownPlugins.getTypes();
-    const auto* current = rack.getPlugin (slot);
+    // Close editors of channels that are gone
+    std::set<PluginChain*> live;
+    for (int i = 0; i < mixer.getNumChannels(); ++i)
+        live.insert (mixer.getChannel (i).chain.get());
+    for (int k = 0; k < Mixer::numAux; ++k)
+        live.insert (mixer.getAux (k).chain.get());
+    for (auto it = editorWindows.begin(); it != editorWindows.end();)
+        it = live.count (it->first.first) == 0 ? editorWindows.erase (it) : std::next (it);
+
+    strips.clear();
+    for (int i = 0; i < mixer.getNumChannels(); ++i)
+    {
+        auto& ch = mixer.getChannel (i);
+        auto strip = std::make_unique<ui::ChannelStrip> (ch, *this);
+        const int uid = ch.uid;
+        strip->onNameClicked = [this, uid] { showChannelMenu (uid); };
+        strip->onChanged = [this] { markDirty(); };
+        wireChain (*ch.chain);
+        channelArea.addAndMakeVisible (*strip);
+        strips.push_back (std::move (strip));
+    }
+
+    if (getWidth() > 0 && getWidth() < preferredWidth())
+        setSize (preferredWidth(), getHeight());
+    resized();
+    refreshEngineInfo();
+}
+
+juce::String MainComponent::defaultInputName (int channel, bool stereo) const
+{
+    return stereo ? "In " + juce::String (channel + 1) + "-" + juce::String (channel + 2)
+                  : "In " + juce::String (channel + 1);
+}
+
+void MainComponent::showAddMenu()
+{
+    std::set<std::string> taken;
+    bool hasOther = false;
+    for (int i = 0; i < mixer.getNumChannels(); ++i)
+    {
+        const auto& s = mixer.getChannel (i).source;
+        if (s.kind == sysaudio::SourceKind::app)
+            taken.insert (s.appId);
+        hasOther = hasOther || s.kind == sysaudio::SourceKind::otherApps;
+    }
+
+    const auto apps = engine->audioApps();
+    const auto input = engine->currentInput();
 
     juce::PopupMenu menu;
-    if (types.isEmpty())
-        menu.addItem (-1, "No plug-ins found yet. Scan first.", false);
-    else
-        juce::KnownPluginList::addToMenu (menu, types, juce::KnownPluginList::sortByManufacturer,
-                                          current != nullptr ? current->getPluginDescription().createIdentifierString()
-                                                             : juce::String());
-    menu.addSeparator();
-    menu.addItem (1, "Remove", current != nullptr || rack.isLoading (slot));
-    menu.addItem (2, "Scan for plug-ins...");
+    menu.addSectionHeader ("Apps");
+    for (size_t i = 0; i < apps.size(); ++i)
+        menu.addItem (addAppBase + (int) i, utf8 (apps[i].name) + (apps[i].playing ? juce::String::fromUTF8 ("  \xe2\x96\xb6") : ""),
+                      taken.count (apps[i].id) == 0);
+    if (apps.empty())
+        menu.addItem (-1, "No apps are using audio yet", false);
+    menu.addItem (addOtherApps, "Other apps (everything not on its own channel)", ! hasOther);
 
-    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (slotRows[(size_t) slot].choose),
-        [this, slot, types] (int result) {
+    menu.addSectionHeader ("Inputs: " + (input.name.empty() ? juce::String ("no input device") : utf8 (input.name)));
+    for (int c = 0; c < input.inputChannels; ++c)
+        menu.addItem (addMonoBase + c, defaultInputName (c, false));
+    for (int c = 0; c + 1 < input.inputChannels; c += 2)
+        menu.addItem (addStereoBase + c, defaultInputName (c, true) + " (stereo)");
+    if (input.inputChannels == 0)
+        menu.addItem (-1, "Choose a device under Hardware inputs", false);
+
+    juce::Component::SafePointer<MainComponent> safe (this);
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (addButton),
+        [safe, apps, input] (int result) {
+            if (safe == nullptr || result <= 0)
+                return;
+            sysaudio::SourceSpec s;
+            juce::String name;
+            if (result == addOtherApps)
+            {
+                s.kind = sysaudio::SourceKind::otherApps;
+                name = "Other apps";
+            }
+            else if (result >= addStereoBase)
+            {
+                s.kind = sysaudio::SourceKind::input;
+                s.inputChannel = result - addStereoBase;
+                s.stereo = true;
+                name = safe->defaultInputName (s.inputChannel, true);
+            }
+            else if (result >= addMonoBase)
+            {
+                s.kind = sysaudio::SourceKind::input;
+                s.inputChannel = result - addMonoBase;
+                name = input.inputChannels == 1 ? juce::String ("Mic") : safe->defaultInputName (s.inputChannel, false);
+            }
+            else if (result >= addAppBase && result - addAppBase < (int) apps.size())
+            {
+                s.kind = sysaudio::SourceKind::app;
+                s.appId = apps[(size_t) (result - addAppBase)].id;
+                name = utf8 (apps[(size_t) (result - addAppBase)].name);
+            }
+            else
+            {
+                return;
+            }
+            safe->mixer.addChannel (s, name);
+            safe->channelView.setViewPosition (safe->channelArea.getWidth(), 0);
+        });
+}
+
+void MainComponent::showChannelMenu (int uid)
+{
+    auto* ch = mixer.findChannel (uid);
+    if (ch == nullptr)
+        return;
+
+    int index = 0;
+    for (int i = 0; i < mixer.getNumChannels(); ++i)
+        if (mixer.getChannel (i).uid == uid)
+            index = i;
+
+    juce::String source;
+    switch (ch->source.kind)
+    {
+        case sysaudio::SourceKind::app: source = "App: " + utf8 (engine->appName (ch->source.appId)); break;
+        case sysaudio::SourceKind::otherApps: source = "Every app without its own channel"; break;
+        case sysaudio::SourceKind::input:
+            source = "Hardware input " + defaultInputName (ch->source.inputChannel, ch->source.stereo).fromFirstOccurrenceOf (" ", false, false);
+            break;
+    }
+
+    juce::PopupMenu menu;
+    menu.addSectionHeader (source);
+    menu.addItem (1, "Rename...");
+    menu.addItem (2, "Move left", index > 0);
+    menu.addItem (3, "Move right", index < mixer.getNumChannels() - 1);
+    menu.addSeparator();
+    menu.addItem (4, "Remove channel");
+
+    juce::Component::SafePointer<MainComponent> safe (this);
+    juce::Component* target = index < (int) strips.size() ? (juce::Component*) strips[(size_t) index].get() : this;
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target), [safe, uid] (int result) {
+        if (safe == nullptr)
+            return;
+        auto* c = safe->mixer.findChannel (uid);
+        if (c == nullptr)
+            return;
+        if (result == 1)
+        {
+            safe->askForText ("Rename channel", "Channel name:", c->name, [safe, uid] (const juce::String& text) {
+                if (safe == nullptr)
+                    return;
+                if (auto* cc = safe->mixer.findChannel (uid); cc != nullptr && text.trim().isNotEmpty())
+                {
+                    cc->name = text.trim();
+                    for (auto& s : safe->strips)
+                        s->refreshControls();
+                    safe->markDirty();
+                }
+            });
+        }
+        else if (result == 2 || result == 3)
+        {
+            safe->mixer.moveChannel (uid, result == 2 ? -1 : 1);
+        }
+        else if (result == 4)
+        {
+            safe->closeEditorsFor (c->chain.get());
+            safe->mixer.removeChannel (uid);
+        }
+    });
+}
+
+//==============================================================================
+void MainComponent::slotClicked (PluginChain& chain, int slot, juce::Component& target, const juce::String& owner, bool asMenu)
+{
+    auto* plugin = chain.getPlugin (slot);
+    if (! asMenu && plugin != nullptr)
+    {
+        openEditor (chain, slot, owner);
+        return;
+    }
+
+    const auto types = mixer.knownPlugins.getTypes();
+    juce::PopupMenu menu;
+
+    if (plugin != nullptr)
+    {
+        menu.addSectionHeader (plugin->getName());
+        menu.addItem (1, "Open editor");
+        menu.addItem (2, "Bypass", true, chain.isBypassed (slot));
+        menu.addItem (3, "Remove");
+        menu.addSeparator();
+    }
+
+    juce::PopupMenu plugins;
+    if (types.isEmpty())
+        plugins.addItem (-1, "No plug-ins found yet. Scan first.", false);
+    else
+        juce::KnownPluginList::addToMenu (plugins, types, juce::KnownPluginList::sortByManufacturer,
+                                          plugin != nullptr ? plugin->getPluginDescription().createIdentifierString()
+                                                            : juce::String());
+
+    if (plugin != nullptr)
+        menu.addSubMenu ("Replace with", plugins);
+    else
+        menu = plugins;
+
+    menu.addSeparator();
+    if (plugin == nullptr && chain.isLoading (slot))
+        menu.addItem (3, "Cancel loading");
+    menu.addItem (4, "Scan for plug-ins...");
+
+    juce::Component::SafePointer<MainComponent> safe (this);
+    auto* chainPtr = &chain;
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target),
+        [safe, chainPtr, slot, types, owner] (int result) {
+            if (safe == nullptr || result == 0)
+                return;
+            // The chain may have gone with its channel while the menu was open
+            bool exists = false;
+            for (int i = 0; i < safe->mixer.getNumChannels(); ++i)
+                exists = exists || safe->mixer.getChannel (i).chain.get() == chainPtr;
+            for (int k = 0; k < Mixer::numAux; ++k)
+                exists = exists || safe->mixer.getAux (k).chain.get() == chainPtr;
+            if (! exists)
+                return;
+
             if (result == 1)
-                rack.removePlugin (slot);
+                safe->openEditor (*chainPtr, slot, owner);
             else if (result == 2)
-                showScanner();
+                chainPtr->setBypassed (slot, ! chainPtr->isBypassed (slot));
+            else if (result == 3)
+                chainPtr->removePlugin (slot);
+            else if (result == 4)
+                safe->showScanner();
             else if (auto index = juce::KnownPluginList::getIndexChosenByMenu (types, result); index >= 0)
             {
-                juce::Component::SafePointer<MainComponent> safe (this);
-                rack.loadPlugin (slot, types.getReference (index), [safe, name = types.getReference (index).name] (const juce::String& error) {
+                const auto name = types.getReference (index).name;
+                chainPtr->loadPlugin (slot, types.getReference (index), [safe, name] (const juce::String& error) {
                     if (error.isNotEmpty() && safe != nullptr)
                         juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon,
                                                                 "Couldn't load " + name, error);
@@ -490,15 +599,16 @@ void MainComponent::showSlotMenu (int slot)
         });
 }
 
-void MainComponent::openEditor (int slot)
+void MainComponent::openEditor (PluginChain& chain, int slot, const juce::String& owner)
 {
-    auto* plugin = rack.getPlugin (slot);
+    auto* plugin = chain.getPlugin (slot);
     if (plugin == nullptr)
         return;
 
-    if (auto& w = editorWindows[(size_t) slot])
+    const auto key = std::make_pair (&chain, slot);
+    if (auto it = editorWindows.find (key); it != editorWindows.end())
     {
-        w->toFront (true);
+        it->second->toFront (true);
         return;
     }
 
@@ -506,15 +616,36 @@ void MainComponent::openEditor (int slot)
     if (editor == nullptr)
         editor = new juce::GenericAudioProcessorEditor (*plugin);
 
+    const juce::String where = slot == 0 && chain.getNumSlots() == Mixer::channelSlots ? "Preamp" : "Insert " + juce::String (chain.getNumSlots() == Mixer::channelSlots ? slot : slot + 1);
     juce::Component::SafePointer<MainComponent> safe (this);
-    editorWindows[(size_t) slot] = std::make_unique<ToolWindow> (
-        juce::String (slot + 1) + ": " + plugin->getName(), editor, editor->isResizable(),
-        [safe, slot] { if (safe != nullptr) safe->closeEditor (slot); });
+    auto* chainPtr = &chain;
+    editorWindows[key] = std::make_unique<ToolWindow> (owner + " \xc2\xb7 " + where + ": " + plugin->getName(), editor,
+                                                       editor->isResizable(),
+                                                       [safe, chainPtr, slot] { if (safe != nullptr) safe->closeEditor (chainPtr, slot); });
 }
 
-void MainComponent::closeEditor (int slot)
+void MainComponent::closeEditor (PluginChain* chain, int slot)
 {
-    editorWindows[(size_t) slot].reset();
+    editorWindows.erase (std::make_pair (chain, slot));
+}
+
+void MainComponent::closeEditorsFor (PluginChain* chain)
+{
+    for (auto it = editorWindows.begin(); it != editorWindows.end();)
+        it = it->first.first == chain ? editorWindows.erase (it) : std::next (it);
+}
+
+void MainComponent::closeAllEditors()
+{
+    editorWindows.clear();
+}
+
+void MainComponent::refreshAllSlots()
+{
+    for (auto& s : strips)
+        s->refreshSlots();
+    for (auto& a : auxStrips)
+        a->refreshSlots();
 }
 
 void MainComponent::showScanner()
@@ -525,7 +656,7 @@ void MainComponent::showScanner()
         return;
     }
 
-    auto* list = new juce::PluginListComponent (rack.formatManager, rack.knownPlugins,
+    auto* list = new juce::PluginListComponent (mixer.formatManager, mixer.knownPlugins,
                                                 appDataFolder().getChildFile ("scan-crash-marker"),
                                                 &settings, true);
     list->setSize (640, 480);
@@ -536,6 +667,181 @@ void MainComponent::showScanner()
 }
 
 //==============================================================================
+juce::File MainComponent::sessionsFolder() const
+{
+    auto dir = appDataFolder().getChildFile ("Sessions");
+    dir.createDirectory();
+    return dir;
+}
+
+void MainComponent::updateSessionButton()
+{
+    sessionButton.setButtonText ("Session: " + (sessionName.isEmpty() ? juce::String ("Untitled") : sessionName)
+                                 + juce::String::fromUTF8 ("  \xe2\x96\xbe"));
+}
+
+void MainComponent::showSessionMenu()
+{
+    auto files = sessionsFolder().findChildFiles (juce::File::findFiles, false, "*.rack");
+    std::sort (files.begin(), files.end(), [] (const juce::File& a, const juce::File& b) {
+        return a.getFileNameWithoutExtension().compareNatural (b.getFileNameWithoutExtension()) < 0;
+    });
+
+    juce::PopupMenu menu;
+    menu.addItem (1, "Save" + (sessionName.isEmpty() ? juce::String() : " \"" + sessionName + "\""), sessionName.isNotEmpty());
+    menu.addItem (2, "Save as...");
+    menu.addItem (3, "New session");
+
+    menu.addSectionHeader ("Load");
+    for (int i = 0; i < files.size(); ++i)
+        menu.addItem (100 + i, files[i].getFileNameWithoutExtension(), true,
+                      files[i].getFileNameWithoutExtension() == sessionName);
+    if (files.isEmpty())
+        menu.addItem (-1, "No saved sessions yet", false);
+
+    if (! files.isEmpty())
+    {
+        juce::PopupMenu del;
+        for (int i = 0; i < files.size(); ++i)
+            del.addItem (500 + i, files[i].getFileNameWithoutExtension());
+        menu.addSeparator();
+        menu.addSubMenu ("Delete", del);
+    }
+
+    juce::Component::SafePointer<MainComponent> safe (this);
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (sessionButton), [safe, files] (int result) {
+        if (safe == nullptr || result <= 0)
+            return;
+        if (result == 1)
+            safe->saveSessionAs (safe->sessionName);
+        else if (result == 2)
+            safe->askForText ("Save session", "Session name:", safe->sessionName,
+                              [safe] (const juce::String& name) { if (safe != nullptr) safe->saveSessionAs (name); });
+        else if (result == 3)
+            safe->newSession();
+        else if (result >= 500 && result - 500 < files.size())
+            files[result - 500].deleteFile();
+        else if (result >= 100 && result - 100 < files.size())
+            safe->loadSession (files[result - 100]);
+    });
+}
+
+void MainComponent::saveSessionAs (const juce::String& rawName)
+{
+    const auto name = juce::File::createLegalFileName (rawName.trim());
+    if (name.isEmpty())
+        return;
+    if (auto xml = mixer.saveState())
+        xml->writeTo (sessionsFolder().getChildFile (name + ".rack"));
+    sessionName = name;
+    updateSessionButton();
+    markDirty();
+}
+
+void MainComponent::loadSession (const juce::File& file)
+{
+    auto xml = juce::parseXML (file);
+    if (xml == nullptr || ! xml->hasTagName ("MIXER"))
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Couldn't open session",
+                                                file.getFileName() + " isn't a session file.");
+        return;
+    }
+    closeAllEditors();
+    mixer.restoreState (*xml);
+    sessionName = file.getFileNameWithoutExtension();
+    updateSessionButton();
+    monitor.refreshControls();
+    for (auto& a : auxStrips)
+        a->refreshControls();
+    markDirty();
+}
+
+void MainComponent::newSession()
+{
+    closeAllEditors();
+    juce::XmlElement empty ("MIXER");
+    empty.setAttribute ("output", juce::String (mixer.outputUid));
+    empty.setAttribute ("record", juce::String (mixer.recordUid));
+    empty.setAttribute ("input", juce::String (mixer.inputUid));
+    mixer.restoreState (empty);
+    createDefaultSession();
+    sessionName.clear();
+    updateSessionButton();
+    monitor.refreshControls();
+    for (auto& a : auxStrips)
+        a->refreshControls();
+}
+
+void MainComponent::createDefaultSession()
+{
+    sysaudio::SourceSpec s;
+    s.kind = sysaudio::SourceKind::otherApps;
+    mixer.addChannel (s, "Other apps");
+}
+
+// Version 1 had one rack of 3 slots on either the whole system or selected apps.
+void MainComponent::migrateOldSettings()
+{
+    const bool selected = settings.getIntValue ("source", 0) == 1;
+    std::vector<std::string> apps;
+    for (auto& id : juce::StringArray::fromLines (settings.getValue ("apps")))
+        if (id.isNotEmpty())
+            apps.push_back (id.toStdString());
+
+    if (selected && ! apps.empty())
+    {
+        for (auto& id : apps)
+        {
+            sysaudio::SourceSpec s;
+            s.kind = sysaudio::SourceKind::app;
+            s.appId = id;
+            mixer.addChannel (s, utf8 (engine->appName (id)));
+        }
+    }
+    else
+    {
+        createDefaultSession();
+    }
+
+    mixer.outputUid = settings.getValue ("output").toStdString();
+
+    if (auto old = settings.getXmlValue ("rack"); old != nullptr && mixer.getNumChannels() > 0)
+    {
+        mixer.monitorDb = (float) juce::jmax ((double) Mixer::minDb, old->getDoubleAttribute ("gainDb", 0.0));
+
+        // Old slots 0-2 become inserts 1-3 on the first channel
+        juce::XmlElement chain ("CHAIN");
+        for (auto* e : old->getChildWithTagNameIterator ("SLOT"))
+        {
+            auto* copy = new juce::XmlElement (*e);
+            copy->setAttribute ("index", e->getIntAttribute ("index", 0) + 1);
+            chain.addChildElement (copy);
+        }
+        mixer.getChannel (0).chain->restoreState (chain);
+    }
+}
+
+void MainComponent::askForText (const juce::String& title, const juce::String& message, const juce::String& initial,
+                                std::function<void (const juce::String&)> onOk)
+{
+    textDialog = std::make_unique<juce::AlertWindow> (title, message, juce::MessageBoxIconType::NoIcon, this);
+    textDialog->addTextEditor ("text", initial);
+    textDialog->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    textDialog->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+
+    juce::Component::SafePointer<MainComponent> safe (this);
+    textDialog->enterModalState (true, juce::ModalCallbackFunction::create ([safe, onOk] (int result) {
+        if (safe == nullptr || safe->textDialog == nullptr)
+            return;
+        const auto text = safe->textDialog->getTextEditorContents ("text");
+        juce::MessageManager::callAsync ([safe] { if (safe != nullptr) safe->textDialog.reset(); });
+        if (result == 1 && onOk)
+            onOk (text);
+    }), false);
+}
+
+//==============================================================================
 void MainComponent::changeListenerCallback (juce::ChangeBroadcaster*)
 {
     markDirty(); // plug-in list changed
@@ -543,11 +849,18 @@ void MainComponent::changeListenerCallback (juce::ChangeBroadcaster*)
 
 void MainComponent::timerCallback()
 {
-    // Apps start and stop playing all the time; keep the list and status fresh.
-    refreshFromEngine();
+    for (auto& s : strips)
+        s->tickMeters();
+    for (auto& a : auxStrips)
+        a->tickMeters();
+    monitor.tickMeters();
+
+    // Apps start and stop all the time; keep states and device lists fresh.
+    if (++ticks % 30 == 0)
+        refreshEngineInfo();
 
     // Plug-in knob changes don't notify us, so also save every 15 s.
-    if (dirty || ++ticksSinceSave >= 15)
+    if (++ticksSinceSave >= 30 * 15 || (dirty && ticksSinceSave >= 30))
         saveSettings();
 }
 
@@ -555,20 +868,11 @@ void MainComponent::saveSettings()
 {
     dirty = false;
     ticksSinceSave = 0;
-    settings.setValue ("power", config.power);
-    settings.setValue ("source", config.source == sysaudio::Source::selectedApps ? 1 : 0);
-    settings.setValue ("output", juce::String (config.outputUid));
-    settings.setValue ("share", config.share);
-
-    juce::StringArray ids;
-    for (auto& id : config.selectedApps)
-        ids.add (id);
-    settings.setValue ("apps", ids.joinIntoString ("\n"));
-
-    if (auto xml = rack.saveState())
-        settings.setValue ("rack", xml.get());
-    if (auto xml = rack.knownPlugins.createXml())
+    settings.setValue ("power", power);
+    settings.setValue ("session", sessionName);
+    if (auto xml = mixer.saveState())
+        settings.setValue ("mixer", xml.get());
+    if (auto xml = mixer.knownPlugins.createXml())
         settings.setValue ("knownPlugins", xml.get());
-
     settings.saveIfNeeded();
 }

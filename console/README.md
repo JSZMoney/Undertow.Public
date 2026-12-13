@@ -1,9 +1,9 @@
 # Undertow Rack
 
-A small Mac app that runs up to three AU/VST3 effects (Undertow or anything else) on your Mac's audio,
-in the spirit of UAD Console or SoundSource, stripped down.
+A UAD Console-style mixer for your Mac's own audio, with no interface needed. Each app, your mic
+or interface inputs, and "everything else" get their own channel strips with AU/VST3 inserts
+(Undertow or anything else), aux effect buses, a monitor section and a record bus.
 
-- **Whole system** by default, or **Selected apps** only.
 - Nothing is installed into the system: no audio driver, no admin password. It uses macOS's own
   audio-tap feature (macOS 14.2 or later), which only exists while the app is running with Power on.
   Turn Power off or quit and your audio goes back to normal.
@@ -20,28 +20,51 @@ It downloads the latest build, puts **Undertow Rack.app** in your own `~/Applica
 clears the download quarantine on it, and opens it. Run the same line again to update.
 
 The first time you turn Power on, macOS asks to allow **Screen & System Audio Recording** for
-Undertow Rack. Allow it (System Settings > Privacy & Security > Screen & System Audio Recording).
-Because the builds aren't signed with a paid Apple certificate, macOS may ask again after an update.
+Undertow Rack (and **Microphone**, if you add an input channel). Allow it in System Settings >
+Privacy & Security. Because the builds aren't signed with a paid Apple certificate, macOS may ask
+again after an update.
 
-## Use
+## The mixer
+
+**Channels** (left). Click **+** to add one:
+- an **app** (Spotify, Chrome...): that app's audio only;
+- **Other apps**: everything that doesn't have its own channel;
+- a hardware **input** (mic, or interface inputs as mono channels or stereo pairs).
+
+Apps that aren't on any channel (and when there's no Other apps channel) play normally, untouched.
+
+Each channel strip, top to bottom:
 
 | Control | What it does |
 |---|---|
-| **Power** | On: your audio runs through the rack. Off: the tap is removed and audio is untouched. |
-| **Source** | *Whole system*, or *Selected apps*: tick the apps to process (apps appear once they've used audio; "playing" shows which are making sound). Unticked apps play normally. |
-| **Output** | Where the processed audio plays. *System default* follows whatever you pick in the menu bar. |
-| **Share as an input device** | Adds an input called **Undertow Rack** that other apps (OBS, Discord, Audition, Ableton...) can pick as their mic/input. It carries the chosen Source (whole system or the ticked apps), without the plug-ins, works with Power on or off, and you still hear everything normally. It only exists while Rack is open. |
-| **Slots 1-3** | Click a slot to choose a plug-in (or Remove). **Edit** opens its window, **Bypass** skips it. Slots run 1 → 2 → 3. |
-| **Volume** | Master output level (-60 dB = muted, up to +6 dB). Output is hard-limited at 0 dBFS. |
-| **Scan for plug-ins...** | Finds your AU and VST3 plug-ins. Run it once after installing, and after adding plug-ins. |
+| **Name** | Click for Rename, Move left/right, Remove. The bar above it is green when the source is live, grey when the app isn't running, red when the input isn't available. |
+| **PREAMP** + 4 insert slots | Click an empty slot to pick a plug-in. Click a loaded one to open it; right-click (or Ctrl-click) for Bypass, Replace, Remove. They run top to bottom. |
+| **AUX 1 / AUX 2** | Post-fader sends to the two effect buses. |
+| **PAN** | Double-click to centre. |
+| **S / M** | Solo (hear only soloed channels) and Mute (monitor mix and sends). |
+| **REC** | Puts the channel on the record bus (pre-fader, so the fader doesn't change the recording). |
+| **Fader** | -inf to +12 dB. Double-click for 0 dB; double-click the number to type a value. |
 
-Everything (power, source, apps, output, plug-ins and their settings, volume) is remembered for next time.
-Closing the window quits the app.
+**AUX 1 / AUX 2** (middle): effect returns with 4 inserts each (put a reverb or delay here), a
+return fader and mute.
+
+**Monitor** (right): volume, **MUTE**, **DIM** (-20 dB) and **MONO**, plus:
+- **Monitor out**: your speakers or headphones (*System default* follows the menu bar).
+- **Record bus out**: send the record mix to a loopback device such as **Serato Virtual Audio**,
+  then pick that device as the input in Audition, OBS, Discord... **PRINT FX** on: the record bus
+  gets channels with their inserts plus the aux returns. Off: channels dry.
+- **Hardware inputs**: which device the input channels come from.
+
+**Sessions** (top): Save, Save as..., New, Load and Delete named setups. Everything is also
+remembered between launches. Closing the window quits the app.
+
+**Plug-ins...** finds your AU and VST3 plug-ins. Run it once after installing, and after adding plug-ins.
+Each plug-in is scanned in a separate process, so one that crashes or hangs is just skipped.
 
 ## Remove
 
-Delete **Undertow Rack.app** from `~/Applications`. Its only other file is its settings, in
-`~/Library/Application Support/Undertow Rack`; to remove both in one step:
+Delete **Undertow Rack.app** from `~/Applications`. Its only other files are its settings and
+sessions, in `~/Library/Application Support/Undertow Rack`; to remove everything in one step:
 
 ```
 curl -fsSL https://raw.githubusercontent.com/JSZMoney/Undertow.Public/main/install-rack-mac.sh | bash -s -- --uninstall
@@ -50,14 +73,19 @@ curl -fsSL https://raw.githubusercontent.com/JSZMoney/Undertow.Public/main/insta
 ## Notes
 
 - Audio from Undertow Rack itself is never re-captured (no feedback).
-- Plug-in latency isn't compensated, so add plug-ins with big look-ahead sparingly if you're watching video.
-- If a plug-in crashes during **Scan**, it's skipped next time.
+- There's no UA DSP here: plug-ins run on the Mac, so monitoring a mic through them has some
+  latency (roughly 10-20 ms on built-in speakers or wired headphones, much more on Bluetooth).
+- Plug-in latency isn't compensated between channels.
+- Not copied from Console: Unison (it changes the hardware preamp itself), cue mixes and talkback.
 
 ## Build
 
 GitHub Actions (`.github/workflows/console.yml`) builds a universal app on every push that changes
 `console/`, and publishes it as the `rack-latest` release plus a numbered `rack-build-N` release.
 Locally: `cmake -S console -B build && cmake --build build`. JUCE 8.0.4 is downloaded automatically.
+On Linux the app builds with a stand-in engine that feeds test tones, for checking the UI and mixer.
 
-Source layout: `SystemAudio_mac.mm` (Core Audio tap + aggregate device), `SystemAudio_stub.cpp`
-(non-Mac stand-in), `Rack.*` (plug-in chain), `MainComponent.*` / `Main.cpp` (UI).
+Source layout: `SystemAudio_mac.mm` (taps, inputs and outputs joined in one private aggregate device),
+`SystemAudio_stub.cpp` (non-Mac stand-in), `Mixer.*` (channels, aux, monitor, record bus, sessions),
+`PluginChain.*` (insert slots), `PluginScanner.*` (out-of-process scan), `Strips.*` (Console-style
+widgets), `MainComponent.*` / `Main.cpp` (window).

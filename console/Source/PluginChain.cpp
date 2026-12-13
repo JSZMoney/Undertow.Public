@@ -1,27 +1,29 @@
-#include "Rack.h"
+#include "PluginChain.h"
 
-#include <cmath>
-
-Rack::Rack()
+PluginChain::PluginChain (juce::AudioPluginFormatManager& fm, int numSlots) : formatManager (fm)
 {
-    formatManager.addDefaultFormats(); // AU + VST3 (JUCE_PLUGINHOST_AU / _VST3)
+    for (int i = 0; i < numSlots; ++i)
+        slots.push_back (std::make_unique<Slot>());
     midi.ensureSize (2048);
 }
 
-Rack::~Rack()
+PluginChain::~PluginChain()
 {
-    for (int i = 0; i < numSlots; ++i)
+    for (auto& s : slots)
     {
-        const juce::SpinLock::ScopedLockType sl (lock);
-        slots[(size_t) i].plugin.reset();
+        std::unique_ptr<juce::AudioPluginInstance> old;
+        {
+            const juce::SpinLock::ScopedLockType sl (lock);
+            old = std::move (s->plugin);
+        }
     }
 }
 
 //==============================================================================
-void Rack::configure (juce::AudioPluginInstance& p, juce::AudioBuffer<float>& scratch, int& ins, int& outs) const
+void PluginChain::configure (juce::AudioPluginInstance& p, juce::AudioBuffer<float>& scratch, int& ins, int& outs) const
 {
     // Ask for stereo in/out on the main buses, with any side-chain buses off. If the plug-in
-    // refuses, keep whatever it wants; render() adapts to odd channel counts.
+    // refuses, keep whatever it wants; process() adapts to odd channel counts.
     auto tryLayout = [&p] (bool disableExtras) {
         auto layout = p.getBusesLayout();
         for (int i = 0; i < layout.inputBuses.size(); ++i)
@@ -46,109 +48,88 @@ void Rack::configure (juce::AudioPluginInstance& p, juce::AudioBuffer<float>& sc
     scratch.setSize (juce::jmax (1, ins, outs), blockSize, false, true, false);
 }
 
-void Rack::prepare (double newSampleRate, int maxBlockSize)
+void PluginChain::prepare (double newSampleRate, int maxBlockSize)
 {
-    // Audio is stopped while this runs, so the blocking lock never waits on the audio thread.
+    // Audio is stopped (or this chain isn't in the mix yet), so this never waits on audio.
     const juce::SpinLock::ScopedLockType sl (lock);
     sampleRate = newSampleRate;
     blockSize = juce::jmax (16, maxBlockSize);
 
     for (auto& s : slots)
-        if (s.plugin != nullptr)
-            configure (*s.plugin, s.scratch, s.ins, s.outs);
-
-    gain.reset (sampleRate, 0.05);
-    gain.setCurrentAndTargetValue (targetGain.load());
-}
-
-void Rack::released()
-{
+        if (s->plugin != nullptr)
+            configure (*s->plugin, s->scratch, s->ins, s->outs);
 }
 
 //==============================================================================
-void Rack::render (float* left, float* right, int numFrames) noexcept
+void PluginChain::process (float* left, float* right, int numFrames) noexcept
 {
-    juce::ScopedNoDenormals noDenormals;
+    const juce::SpinLock::ScopedTryLockType tl (lock);
+    if (! tl.isLocked())
+        return; // a slot is being swapped: pass this block through
 
+    for (int offset = 0; offset < numFrames; offset += blockSize)
     {
-        const juce::SpinLock::ScopedTryLockType tl (lock);
+        const int n = juce::jmin (blockSize, numFrames - offset);
+        float* l = left + offset;
+        float* r = right + offset;
 
-        if (tl.isLocked()) // otherwise a slot is being swapped: pass this block through dry
+        for (auto& sp : slots)
         {
-            for (int offset = 0; offset < numFrames; offset += blockSize)
+            auto& s = *sp;
+            if (s.plugin == nullptr || s.bypassed.load (std::memory_order_relaxed))
+                continue;
+
+            const int numCh = s.scratch.getNumChannels();
+            if (numCh == 0 || s.scratch.getNumSamples() < n)
+                continue;
+
+            // A view of the preallocated scratch: no allocation here.
+            juce::AudioBuffer<float> buffer (s.scratch.getArrayOfWritePointers(), numCh, n);
+            buffer.clear();
+
+            if (s.ins >= 2)
             {
-                const int n = juce::jmin (blockSize, numFrames - offset);
-                float* l = left + offset;
-                float* r = right + offset;
+                buffer.copyFrom (0, 0, l, n);
+                buffer.copyFrom (1, 0, r, n);
+            }
+            else if (s.ins == 1)
+            {
+                buffer.copyFrom (0, 0, l, n, 0.5f);
+                buffer.addFrom (0, 0, r, n, 0.5f);
+            }
 
-                for (auto& s : slots)
-                {
-                    if (s.plugin == nullptr || s.bypassed.load (std::memory_order_relaxed))
-                        continue;
+            midi.clear();
+            s.plugin->processBlock (buffer, midi);
 
-                    const int numCh = s.scratch.getNumChannels();
-                    if (numCh == 0 || s.scratch.getNumSamples() < n)
-                        continue;
-
-                    // A view of the preallocated scratch: no allocation here.
-                    juce::AudioBuffer<float> buffer (s.scratch.getArrayOfWritePointers(), numCh, n);
-                    buffer.clear();
-
-                    if (s.ins >= 2)
-                    {
-                        buffer.copyFrom (0, 0, l, n);
-                        buffer.copyFrom (1, 0, r, n);
-                    }
-                    else if (s.ins == 1)
-                    {
-                        buffer.copyFrom (0, 0, l, n, 0.5f);
-                        buffer.addFrom (0, 0, r, n, 0.5f);
-                    }
-
-                    midi.clear();
-                    s.plugin->processBlock (buffer, midi);
-
-                    if (s.outs >= 2)
-                    {
-                        juce::FloatVectorOperations::copy (l, buffer.getReadPointer (0), n);
-                        juce::FloatVectorOperations::copy (r, buffer.getReadPointer (1), n);
-                    }
-                    else if (s.outs == 1)
-                    {
-                        juce::FloatVectorOperations::copy (l, buffer.getReadPointer (0), n);
-                        juce::FloatVectorOperations::copy (r, buffer.getReadPointer (0), n);
-                    }
-                }
+            if (s.outs >= 2)
+            {
+                juce::FloatVectorOperations::copy (l, buffer.getReadPointer (0), n);
+                juce::FloatVectorOperations::copy (r, buffer.getReadPointer (1), n);
+            }
+            else if (s.outs == 1)
+            {
+                juce::FloatVectorOperations::copy (l, buffer.getReadPointer (0), n);
+                juce::FloatVectorOperations::copy (r, buffer.getReadPointer (0), n);
             }
         }
     }
-
-    // Master volume, and never pass NaN/inf or wild values to the speakers
-    gain.setTargetValue (targetGain.load (std::memory_order_relaxed));
-    for (int i = 0; i < numFrames; ++i)
-    {
-        const float g = gain.getNextValue();
-        float a = left[i] * g, b = right[i] * g;
-        left[i] = std::isfinite (a) ? juce::jlimit (-1.0f, 1.0f, a) : 0.0f;
-        right[i] = std::isfinite (b) ? juce::jlimit (-1.0f, 1.0f, b) : 0.0f;
-    }
 }
 
 //==============================================================================
-void Rack::loadPlugin (int slot, const juce::PluginDescription& desc, LoadCallback onDone,
-                       const juce::MemoryBlock* state)
+void PluginChain::loadPlugin (int slot, const juce::PluginDescription& desc, LoadCallback onDone,
+                              const juce::MemoryBlock* state)
 {
-    if (! juce::isPositiveAndBelow (slot, numSlots))
+    if (! juce::isPositiveAndBelow (slot, getNumSlots()))
         return;
 
-    auto& s = slots[(size_t) slot];
+    auto& s = *slots[(size_t) slot];
     const int token = ++s.loadToken;
     s.loading = true;
     s.pendingDesc = desc;
     s.pendingState = state != nullptr ? *state : juce::MemoryBlock();
     changed (slot);
 
-    juce::WeakReference<Rack> weak (this);
+    juce::WeakReference<PluginChain> weak (this);
 
     formatManager.createPluginInstanceAsync (desc, sampleRate, blockSize,
         [weak, slot, token, onDone] (std::unique_ptr<juce::AudioPluginInstance> instance, const juce::String& error)
@@ -157,7 +138,7 @@ void Rack::loadPlugin (int slot, const juce::PluginDescription& desc, LoadCallba
             if (self == nullptr)
                 return;
 
-            auto& sl = self->slots[(size_t) slot];
+            auto& sl = *self->slots[(size_t) slot];
             if (token != sl.loadToken)
                 return; // replaced or removed while loading
 
@@ -202,12 +183,12 @@ void Rack::loadPlugin (int slot, const juce::PluginDescription& desc, LoadCallba
         });
 }
 
-void Rack::removePlugin (int slot)
+void PluginChain::removePlugin (int slot)
 {
-    if (! juce::isPositiveAndBelow (slot, numSlots))
+    if (! juce::isPositiveAndBelow (slot, getNumSlots()))
         return;
 
-    auto& s = slots[(size_t) slot];
+    auto& s = *slots[(size_t) slot];
     ++s.loadToken;
     s.loading = false;
     s.pendingState.reset();
@@ -229,56 +210,57 @@ void Rack::removePlugin (int slot)
     changed (slot);
 }
 
-juce::AudioPluginInstance* Rack::getPlugin (int slot) const
+juce::AudioPluginInstance* PluginChain::getPlugin (int slot) const
 {
-    return juce::isPositiveAndBelow (slot, numSlots) ? slots[(size_t) slot].plugin.get() : nullptr;
+    return juce::isPositiveAndBelow (slot, getNumSlots()) ? slots[(size_t) slot]->plugin.get() : nullptr;
 }
 
-bool Rack::isLoading (int slot) const
+bool PluginChain::isLoading (int slot) const
 {
-    return juce::isPositiveAndBelow (slot, numSlots) && slots[(size_t) slot].loading;
+    return juce::isPositiveAndBelow (slot, getNumSlots()) && slots[(size_t) slot]->loading;
 }
 
-juce::String Rack::getLoadingName (int slot) const
+juce::String PluginChain::getSlotName (int slot) const
 {
-    return isLoading (slot) ? slots[(size_t) slot].pendingDesc.name : juce::String();
+    if (! juce::isPositiveAndBelow (slot, getNumSlots()))
+        return {};
+    auto& s = *slots[(size_t) slot];
+    if (s.loading)
+        return s.pendingDesc.name;
+    return s.plugin != nullptr ? s.plugin->getName() : juce::String();
 }
 
-void Rack::setBypassed (int slot, bool b)
+void PluginChain::setBypassed (int slot, bool b)
 {
-    if (juce::isPositiveAndBelow (slot, numSlots))
+    if (juce::isPositiveAndBelow (slot, getNumSlots()))
     {
-        slots[(size_t) slot].bypassed = b;
+        slots[(size_t) slot]->bypassed = b;
         changed (slot);
     }
 }
 
-bool Rack::isBypassed (int slot) const
+bool PluginChain::isBypassed (int slot) const
 {
-    return juce::isPositiveAndBelow (slot, numSlots) && slots[(size_t) slot].bypassed.load();
+    return juce::isPositiveAndBelow (slot, getNumSlots()) && slots[(size_t) slot]->bypassed.load();
 }
 
-void Rack::setMasterGainDb (float db)
-{
-    masterDb = juce::jlimit (minGainDb, 6.0f, db);
-    targetGain = masterDb <= minGainDb ? 0.0f : juce::Decibels::decibelsToGain (masterDb);
-}
-
-void Rack::changed (int slot)
+void PluginChain::changed (int slot)
 {
     if (onSlotChanged)
         onSlotChanged (slot);
 }
 
 //==============================================================================
-std::unique_ptr<juce::XmlElement> Rack::saveState() const
+std::unique_ptr<juce::XmlElement> PluginChain::saveState (const juce::String& tag) const
 {
-    auto xml = std::make_unique<juce::XmlElement> ("RACK");
-    xml->setAttribute ("gainDb", (double) masterDb);
+    auto xml = std::make_unique<juce::XmlElement> (tag);
 
-    for (int i = 0; i < numSlots; ++i)
+    for (int i = 0; i < getNumSlots(); ++i)
     {
-        auto& s = slots[(size_t) i];
+        auto& s = *slots[(size_t) i];
+        if (s.plugin == nullptr && ! s.loading && ! s.bypassed.load())
+            continue;
+
         auto* e = xml->createNewChildElement ("SLOT");
         e->setAttribute ("index", i);
         e->setAttribute ("bypass", s.bypassed.load());
@@ -300,18 +282,16 @@ std::unique_ptr<juce::XmlElement> Rack::saveState() const
     return xml;
 }
 
-void Rack::restoreState (const juce::XmlElement& xml)
+void PluginChain::restoreState (const juce::XmlElement& xml)
 {
-    if (! xml.hasTagName ("RACK"))
-        return;
-
-    setMasterGainDb ((float) xml.getDoubleAttribute ("gainDb", 0.0));
+    std::vector<bool> seen ((size_t) getNumSlots(), false);
 
     for (auto* e : xml.getChildWithTagNameIterator ("SLOT"))
     {
         const int i = e->getIntAttribute ("index", -1);
-        if (! juce::isPositiveAndBelow (i, numSlots))
+        if (! juce::isPositiveAndBelow (i, getNumSlots()))
             continue;
+        seen[(size_t) i] = true;
 
         setBypassed (i, e->getBoolAttribute ("bypass", false));
 
@@ -327,4 +307,11 @@ void Rack::restoreState (const juce::XmlElement& xml)
             removePlugin (i);
         }
     }
+
+    for (int i = 0; i < getNumSlots(); ++i)
+        if (! seen[(size_t) i])
+        {
+            setBypassed (i, false);
+            removePlugin (i);
+        }
 }
