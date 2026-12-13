@@ -158,6 +158,7 @@ struct SubGenerator
     double jumpCand = 0.0, tiltComp = 1.0;
     int sinceSteer = 1 << 30;   // samples since the pitch was last updated
     bool primed = false;
+    int jumpCount = 0, idleSamples = 12000;   // "silence" = no pitch update for 250 ms
     double period = 400.0, ampSmooth = 0.0, ampCoef = 0.0, pitchGain = 0.0, srate = 48000.0;
     bool armed = false, tooHigh = false;
     int sinceCross = 0;
@@ -187,6 +188,7 @@ struct SubGenerator
         maxPeriod = (int) (sr / 22.0);
         minPeriod = (int) (sr / 175.0);
         srate = sr;
+        idleSamples = (int) (sr * 0.25);
         ampCoef = 1.0 - std::exp (-1.0 / (sr * 0.006));   // smooth the loudness so it can't add grit
         reset();
     }
@@ -196,7 +198,7 @@ struct SubGenerator
         for (auto* l : { &inHp48, &inLp220, &rLowLp, &rRestHp, &rMidLp, &rHighHp, &apInLp, &apInHp, &deepHp, &deepLp }) l->reset();
         tilt.reset(); for (auto& f : post) f.reset(); postHp.reset();
         for (auto* l : { &xLowLp, &xLowHp, &xHighLp, &xHighHp, &apLp, &apHp }) l->reset();
-        env = ampEnv = gate = prevTilt = ampSmooth = pitchGain = jumpCand = 0.0; tiltComp = 1.0; sinceSteer = 1 << 30; primed = false;
+        env = ampEnv = gate = prevTilt = ampSmooth = pitchGain = jumpCand = 0.0; tiltComp = 1.0; sinceSteer = 1 << 30; primed = false; jumpCount = 0;
         armed = tooHigh = false; sinceFlip = sinceCross = 0; period = minPeriod > 0 ? minPeriod * 4.0 : 400.0;
         phase = 0.0; inc = kPi / period;
     }
@@ -236,7 +238,7 @@ struct SubGenerator
             sinceCross = 0;
             trigger = ! tooHigh && sinceFlip >= minPeriod;
         }
-        if (trigger && sinceSteer > maxPeriod && ! primed)
+        if (trigger && sinceSteer > idleSamples && ! primed)
         {
             // First cycle after silence: just start the clock (the time since the last crossing
             // means nothing yet). The next cycle sets the pitch directly.
@@ -261,17 +263,23 @@ struct SubGenerator
             // A big jump UP must repeat for two cycles before the sub follows it, so one-off blips
             // (a snare hit or vocal between bass notes) don't make the sub hop around. Moves DOWN
             // are followed at once: that's a kick's pitch sweep, an 808 slide or a new lower note.
-            // (Only while a sub is already sounding: from silence, e.g. a kick, lock on at once.)
-            const bool bigJump = cand < period / 1.3 && sinceSteer < maxPeriod;
+            // This applies through short gaps too (a sidechained bass ducking under each kick), so
+            // the kick's pitch sweep can't drag the sub into a "laser zap" while a bass line plays.
+            const bool bigJump = cand < period / 1.3 && sinceSteer <= idleSamples;
             if (bigJump)
             {
-                const bool confirms = jumpCand > 0.0 && std::abs (cand / jumpCand - 1.0) < 0.25;
+                // The new pitch must hold steady (within 12%) for three cycles in a row: a real new
+                // note does, a kick's fast-falling sweep never does.
+                const bool consistent = jumpCand > 0.0 && std::abs (cand / jumpCand - 1.0) < 0.12;
+                jumpCount = consistent ? jumpCount + 1 : 0;
+                const bool confirms = jumpCount >= 2;
                 if (! confirms)
-                    jumpCand = cand;    // wait for a second cycle; keep running at the old pitch
+                    jumpCand = cand;    // keep running at the old pitch meanwhile
                 else
                 {
                     period = cand;      // confirmed: switch straight to the new note
                     jumpCand = 0.0;
+                    jumpCount = 0;
                     steer = true;
                 }
             }
@@ -280,6 +288,7 @@ struct SubGenerator
                 // Each input cycle = half a cycle of the sub. Remember how long it took.
                 period += 0.5 * (cand - period);
                 jumpCand = 0.0;
+                jumpCount = 0;
                 steer = true;
             }
             }
