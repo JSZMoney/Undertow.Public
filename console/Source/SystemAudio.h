@@ -24,6 +24,7 @@ struct Device
 {
     std::string uid, name;
     int inputChannels = 0, outputChannels = 0;
+    bool isVirtual = false; // a software device (loopback such as BlackHole or Serato Virtual Audio)
 };
 
 struct AudioApp
@@ -45,12 +46,14 @@ struct SourceSpec
 {
     SourceKind kind = SourceKind::otherApps;
     std::string appId;    // app
-    int inputChannel = 0; // input: 0-based channel on the input device
-    bool stereo = false;  // input: use inputChannel and inputChannel + 1
+    std::string deviceUid; // input: the device; empty = the system default input
+    int inputChannel = 0;  // input: 0-based channel on that device
+    bool stereo = false;   // input: use inputChannel and inputChannel + 1
 
     bool operator== (const SourceSpec& o) const
     {
-        return kind == o.kind && appId == o.appId && inputChannel == o.inputChannel && stereo == o.stereo;
+        return kind == o.kind && appId == o.appId && deviceUid == o.deviceUid
+            && inputChannel == o.inputChannel && stereo == o.stereo;
     }
     bool operator!= (const SourceSpec& o) const { return ! (*this == o); }
 };
@@ -69,7 +72,7 @@ struct Config
     std::vector<SourceSpec> sources; // in mixer channel order
     std::string outputUid;           // monitor output; empty = system default output
     std::string recordUid;           // record output (e.g. Serato Virtual Audio); empty = none
-    std::string inputUid;            // hardware inputs; empty = system default input
+    std::string inputUid;            // input channels without a device of their own; empty = system default
 };
 
 // What render() gets. Every source pointer is valid (silence when the source isn't live).
@@ -110,7 +113,8 @@ public:
     virtual std::vector<Device> inputDevices() = 0;
     virtual std::string defaultOutputName() = 0;
     virtual Device defaultInput() = 0;
-    virtual Device currentInput() = 0;              // the input device in use (or that would be)
+    virtual Device currentInput() = 0;              // the default for input channels without a device
+    virtual Device deviceInfo (const std::string& uid) = 0; // empty uid = currentInput()
     virtual std::vector<AudioApp> audioApps() = 0;  // apps that are using audio
     virtual std::string appName (const std::string& appId) = 0;
 

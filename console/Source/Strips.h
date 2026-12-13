@@ -151,7 +151,7 @@ public:
     void refreshControls();
     void tickMeters();
 
-    juce::ComboBox outputBox, recordBox, inputBox;
+    juce::ComboBox outputBox, recordBox;
     juce::Label recordStatus;
     std::function<void()> onChanged;
 
@@ -164,7 +164,7 @@ private:
     juce::Label volumeValue;
     juce::TextButton muteButton { "MUTE" }, dimButton { "DIM" }, monoButton { "MONO" };
     LevelMeter mainMeter, recordMeter;
-    juce::Label outputLabel { {}, "Monitor out" }, recordLabel { {}, "Record bus out" }, inputLabel { {}, "Hardware inputs" };
+    juce::Label outputLabel { {}, "Monitor out" }, recordLabel { {}, "Record bus out" };
     juce::TextButton printFx { "PRINT FX" };
 };
 

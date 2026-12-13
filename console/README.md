@@ -29,7 +29,9 @@ again after an update.
 **Channels** (left). Click **+** to add one:
 - an **app** (Spotify, Chrome...): that app's audio only;
 - **Other apps**: everything that doesn't have its own channel;
-- a hardware **input** (mic, or interface inputs as mono channels or stereo pairs).
+- a **virtual** channel **V1, V2, V3...** (see below);
+- a hardware **input** (mic, or interface inputs as mono channels or stereo pairs). Inputs from
+  different devices can be used at the same time.
 
 Apps that aren't on any channel (and when there's no Other apps channel) play normally, untouched.
 
@@ -45,6 +47,17 @@ Each channel strip, top to bottom:
 | **REC** | Puts the channel on the record bus (pre-fader, so the fader doesn't change the recording). |
 | **Fader** | -inf to +12 dB. Double-click for 0 dB; double-click the number to type a value. |
 
+**Virtual channels (V1, V2...)** are like Console's virtual inputs: another app (Ableton,
+Audition...) picks a loopback device as its *output*, and Rack gets it as a channel. Every stereo
+pair of a loopback device is one V channel: channels 1-2 are V1, 3-4 are V2, and so on.
+- **Serato Virtual Audio** (2 channels) gives you V1.
+- For more, install the free **BlackHole 16ch** (8 stereo V channels). It's a small audio driver,
+  so its installer asks for your admin password once. Rack itself still installs nothing.
+- In Ableton, set the audio output device to the loopback, then send tracks to 1/2, 3/4... to put
+  them on V1, V2...
+- Don't use the same loopback for V channels and the **Record bus out**: that would feed back, so
+  Rack skips the record bus when they match.
+
 **AUX 1 / AUX 2** (middle): effect returns with 4 inserts each (put a reverb or delay here), a
 return fader and mute.
 
@@ -53,7 +66,6 @@ return fader and mute.
 - **Record bus out**: send the record mix to a loopback device such as **Serato Virtual Audio**,
   then pick that device as the input in Audition, OBS, Discord... **PRINT FX** on: the record bus
   gets channels with their inserts plus the aux returns. Off: channels dry.
-- **Hardware inputs**: which device the input channels come from.
 
 **Sessions** (top): Save, Save as..., New, Load and Delete named setups. Everything is also
 remembered between launches. Closing the window quits the app.

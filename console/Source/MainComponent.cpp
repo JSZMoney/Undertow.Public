@@ -48,13 +48,20 @@ juce::String stateText (sysaudio::SourceState s)
     {
         case sysaudio::SourceState::live: return "Live";
         case sysaudio::SourceState::notRunning: return "Not running (or hasn't played audio yet)";
-        case sysaudio::SourceState::unavailable: return "Not available (check the input device)";
+        case sysaudio::SourceState::unavailable: return "Not available (is its device connected?)";
         case sysaudio::SourceState::off: break;
     }
     return "Power is off";
 }
 
-constexpr int addAppBase = 100, addOtherApps = 2, addMonoBase = 1000, addStereoBase = 2000;
+constexpr int addAppBase = 100, addOtherApps = 2, addInputBase = 5000;
+
+// An input channel the add menu offers
+struct InputChoice
+{
+    sysaudio::SourceSpec spec;
+    juce::String name;
+};
 } // namespace
 
 //==============================================================================
@@ -127,15 +134,6 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
             mixer.recordUid.clear();
         else if (id >= 2 && id - 2 < (int) shownOutputs.size())
             mixer.recordUid = shownOutputs[(size_t) (id - 2)].uid;
-        applyEngineConfig();
-        markDirty();
-    };
-    monitor.inputBox.onChange = [this] {
-        const int id = monitor.inputBox.getSelectedId();
-        if (id == 1)
-            mixer.inputUid.clear();
-        else if (id >= 2 && id - 2 < (int) shownInputs.size())
-            mixer.inputUid = shownInputs[(size_t) (id - 2)].uid;
         applyEngineConfig();
         markDirty();
     };
@@ -334,12 +332,10 @@ void MainComponent::refreshDevices()
         };
         fill (monitor.outputBox, "System default (" + utf8 (defOut) + ")", shownOutputs);
         fill (monitor.recordBox, "None", shownOutputs);
-        fill (monitor.inputBox, "System default (" + utf8 (defIn) + ")", shownInputs);
     }
 
     select (monitor.outputBox, shownOutputs, mixer.outputUid);
     select (monitor.recordBox, shownOutputs, mixer.recordUid);
-    select (monitor.inputBox, shownInputs, mixer.inputUid);
 }
 
 //==============================================================================
@@ -392,17 +388,20 @@ juce::String MainComponent::defaultInputName (int channel, bool stereo) const
 void MainComponent::showAddMenu()
 {
     std::set<std::string> taken;
+    std::vector<sysaudio::SourceSpec> existingInputs;
     bool hasOther = false;
     for (int i = 0; i < mixer.getNumChannels(); ++i)
     {
         const auto& s = mixer.getChannel (i).source;
         if (s.kind == sysaudio::SourceKind::app)
             taken.insert (s.appId);
+        if (s.kind == sysaudio::SourceKind::input)
+            existingInputs.push_back (s);
         hasOther = hasOther || s.kind == sysaudio::SourceKind::otherApps;
     }
 
     const auto apps = engine->audioApps();
-    const auto input = engine->currentInput();
+    const auto devices = engine->inputDevices();
 
     juce::PopupMenu menu;
     menu.addSectionHeader ("Apps");
@@ -413,17 +412,59 @@ void MainComponent::showAddMenu()
         menu.addItem (-1, "No apps are using audio yet", false);
     menu.addItem (addOtherApps, "Other apps (everything not on its own channel)", ! hasOther);
 
-    menu.addSectionHeader ("Inputs: " + (input.name.empty() ? juce::String ("no input device") : utf8 (input.name)));
-    for (int c = 0; c < input.inputChannels; ++c)
-        menu.addItem (addMonoBase + c, defaultInputName (c, false));
-    for (int c = 0; c + 1 < input.inputChannels; c += 2)
-        menu.addItem (addStereoBase + c, defaultInputName (c, true) + " (stereo)");
-    if (input.inputChannels == 0)
-        menu.addItem (-1, "Choose a device under Hardware inputs", false);
+    // Inputs: virtual (loopback) devices first, as V1, V2... stereo pairs, then hardware
+    std::vector<InputChoice> choices;
+    auto addChoice = [&] (juce::PopupMenu& m, const sysaudio::Device& d, int channel, bool stereo,
+                          const juce::String& name, const juce::String& label) {
+        sysaudio::SourceSpec spec;
+        spec.kind = sysaudio::SourceKind::input;
+        spec.deviceUid = d.uid;
+        spec.inputChannel = channel;
+        spec.stereo = stereo;
+        const bool exists = std::find (existingInputs.begin(), existingInputs.end(), spec) != existingInputs.end();
+        m.addItem (addInputBase + (int) choices.size(), label, ! exists);
+        choices.push_back ({ spec, name });
+    };
+
+    bool anyVirtual = false;
+    for (auto& d : devices)
+    {
+        if (! d.isVirtual || d.inputChannels < 2)
+            continue;
+        anyVirtual = true;
+        menu.addSectionHeader ("Virtual: " + utf8 (d.name));
+        juce::PopupMenu sub;
+        const int pairs = d.inputChannels / 2;
+        for (int p = 0; p < pairs; ++p)
+        {
+            const auto v = "V" + juce::String (p + 1);
+            addChoice (p < 4 ? menu : sub, d, 2 * p, true, v,
+                       v + "   (" + juce::String (2 * p + 1) + "-" + juce::String (2 * p + 2) + ")");
+        }
+        if (pairs > 4)
+            menu.addSubMenu ("V5 - V" + juce::String (pairs), sub);
+    }
+    if (! anyVirtual)
+    {
+        menu.addSectionHeader ("Virtual");
+        menu.addItem (-1, "No loopback device found (e.g. BlackHole 16ch)", false);
+    }
+
+    for (auto& d : devices)
+    {
+        if (d.isVirtual)
+            continue;
+        menu.addSectionHeader ("Inputs: " + utf8 (d.name));
+        const bool mic = d.inputChannels == 1;
+        for (int c = 0; c < d.inputChannels; ++c)
+            addChoice (menu, d, c, false, mic ? juce::String ("Mic") : defaultInputName (c, false), defaultInputName (c, false));
+        for (int c = 0; c + 1 < d.inputChannels; c += 2)
+            addChoice (menu, d, c, true, defaultInputName (c, true), defaultInputName (c, true) + " (stereo)");
+    }
 
     juce::Component::SafePointer<MainComponent> safe (this);
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (addButton),
-        [safe, apps, input] (int result) {
+        [safe, apps, choices] (int result) {
             if (safe == nullptr || result <= 0)
                 return;
             sysaudio::SourceSpec s;
@@ -433,18 +474,10 @@ void MainComponent::showAddMenu()
                 s.kind = sysaudio::SourceKind::otherApps;
                 name = "Other apps";
             }
-            else if (result >= addStereoBase)
+            else if (result >= addInputBase && result - addInputBase < (int) choices.size())
             {
-                s.kind = sysaudio::SourceKind::input;
-                s.inputChannel = result - addStereoBase;
-                s.stereo = true;
-                name = safe->defaultInputName (s.inputChannel, true);
-            }
-            else if (result >= addMonoBase)
-            {
-                s.kind = sysaudio::SourceKind::input;
-                s.inputChannel = result - addMonoBase;
-                name = input.inputChannels == 1 ? juce::String ("Mic") : safe->defaultInputName (s.inputChannel, false);
+                s = choices[(size_t) (result - addInputBase)].spec;
+                name = choices[(size_t) (result - addInputBase)].name;
             }
             else if (result >= addAppBase && result - addAppBase < (int) apps.size())
             {
@@ -478,8 +511,13 @@ void MainComponent::showChannelMenu (int uid)
         case sysaudio::SourceKind::app: source = "App: " + utf8 (engine->appName (ch->source.appId)); break;
         case sysaudio::SourceKind::otherApps: source = "Every app without its own channel"; break;
         case sysaudio::SourceKind::input:
-            source = "Hardware input " + defaultInputName (ch->source.inputChannel, ch->source.stereo).fromFirstOccurrenceOf (" ", false, false);
+        {
+            const auto d = engine->deviceInfo (ch->source.deviceUid);
+            const auto chans = ch->source.stereo ? juce::String (ch->source.inputChannel + 1) + "-" + juce::String (ch->source.inputChannel + 2)
+                                                 : juce::String (ch->source.inputChannel + 1);
+            source = (d.name.empty() ? juce::String ("Input device (not connected)") : utf8 (d.name)) + ", channel" + (ch->source.stereo ? "s " : " ") + chans;
             break;
+        }
     }
 
     juce::PopupMenu menu;

@@ -395,6 +395,7 @@ std::unique_ptr<juce::XmlElement> Mixer::saveState() const
         auto* e = xml->createNewChildElement ("CHANNEL");
         e->setAttribute ("kind", kindName (c->source.kind));
         e->setAttribute ("app", juce::String (c->source.appId));
+        e->setAttribute ("device", juce::String (c->source.deviceUid));
         e->setAttribute ("inputChannel", c->source.inputChannel);
         e->setAttribute ("stereo", c->source.stereo);
         e->setAttribute ("name", c->name);
@@ -444,6 +445,7 @@ void Mixer::restoreState (const juce::XmlElement& xml)
         sysaudio::SourceSpec s;
         s.kind = kindFromName (e->getStringAttribute ("kind"));
         s.appId = e->getStringAttribute ("app").toStdString();
+        s.deviceUid = e->getStringAttribute ("device").toStdString();
         s.inputChannel = e->getIntAttribute ("inputChannel", 0);
         s.stereo = e->getBoolAttribute ("stereo", false);
 

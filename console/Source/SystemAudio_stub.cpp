@@ -33,14 +33,14 @@ public:
 
     std::vector<Device> outputDevices() override
     {
-        return { { "stub.out", "Test speakers", 0, 2 }, { "stub.loop", "Test loopback", 2, 2 } };
+        return { { "stub.out", "Test speakers", 0, 2, false }, { "stub.loop", "Test loopback 16ch", 16, 16, true } };
     }
     std::vector<Device> inputDevices() override
     {
-        return { { "stub.in", "Test microphone", 1, 0 }, { "stub.loop", "Test loopback", 2, 2 } };
+        return { { "stub.in", "Test microphone", 1, 0, false }, { "stub.loop", "Test loopback 16ch", 16, 16, true } };
     }
     std::string defaultOutputName() override { return "Test speakers"; }
-    Device defaultInput() override { return { "stub.in", "Test microphone", 1, 0 }; }
+    Device defaultInput() override { return { "stub.in", "Test microphone", 1, 0, false }; }
     Device currentInput() override
     {
         for (auto& d : inputDevices())
@@ -48,6 +48,16 @@ public:
                 return d;
         return defaultInput();
     }
+    Device deviceInfo (const std::string& uid) override
+    {
+        if (uid.empty())
+            return currentInput();
+        for (auto& d : inputDevices())
+            if (d.uid == uid)
+                return d;
+        return {};
+    }
+
     std::vector<AudioApp> audioApps() override
     {
         return { { "com.example.player", "Example Player", true }, { "com.example.browser", "Example Browser", false } };
@@ -78,7 +88,7 @@ public:
             return SourceState::notRunning;
         if (s.kind == SourceKind::input)
         {
-            const int channels = config.inputUid == "stub.loop" ? 2 : 1;
+            const int channels = const_cast<StubEngine*> (this)->deviceInfo (s.deviceUid).inputChannels;
             return s.inputChannel + (s.stereo ? 1 : 0) < channels ? SourceState::live : SourceState::unavailable;
         }
         return SourceState::live;

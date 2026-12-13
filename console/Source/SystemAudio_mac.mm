@@ -1,8 +1,9 @@
 // macOS implementation: Core Audio process taps (macOS 14.2+) plus hardware devices.
 //
 // While Power is on, one private aggregate device joins:
-//   - the monitor output device (the clock), and optionally a record output device
-//     (e.g. Serato Virtual Audio) and a hardware input device (mic / interface)
+//   - the monitor output device (the clock), optionally a record output device
+//     (e.g. Serato Virtual Audio), and every input device the input channels use
+//     (mic, interface, or a loopback such as BlackHole for virtual channels V1, V2...)
 //   - one tap per app channel (a mixdown of that app's processes, muted while tapped),
 //     plus one "all other apps" tap (everything except this app and the app channels)
 // One IOProc reads every source, runs the mixer, and writes the monitor mix and the record
@@ -122,7 +123,7 @@ AudioObjectID defaultDevice (AudioObjectPropertySelector sel)
 
 NSString* const aggregateUIDPrefix = @"com.undertowaudio.rack.aggregate.";
 
-Device deviceInfo (AudioObjectID dev)
+Device describeDevice (AudioObjectID dev)
 {
     Device d;
     if (dev == kAudioObjectUnknown)
@@ -131,6 +132,9 @@ Device deviceInfo (AudioObjectID dev)
     d.name = str (getString (dev, kAudioObjectPropertyName));
     d.inputChannels = totalChannels (dev, kAudioObjectPropertyScopeInput);
     d.outputChannels = totalChannels (dev, kAudioObjectPropertyScopeOutput);
+    UInt32 transport = 0;
+    getProp (dev, kAudioDevicePropertyTransportType, transport);
+    d.isVirtual = transport == kAudioDeviceTransportTypeVirtual;
     return d;
 }
 
@@ -142,7 +146,7 @@ std::vector<Device> allDevices()
         NSString* uid = getString (dev, kAudioDevicePropertyDeviceUID);
         if (uid == nil || [uid hasPrefix: aggregateUIDPrefix] || [uid hasPrefix: @"com.undertowaudio.rack."])
             continue;
-        list.push_back (deviceInfo (dev));
+        list.push_back (describeDevice (dev));
     }
     return list;
 }
@@ -389,9 +393,14 @@ public:
         return str (getString (defaultDevice (kAudioHardwarePropertyDefaultOutputDevice), kAudioObjectPropertyName));
     }
 
-    Device defaultInput() override { return deviceInfo (defaultDevice (kAudioHardwarePropertyDefaultInputDevice)); }
+    Device defaultInput() override { return describeDevice (defaultDevice (kAudioHardwarePropertyDefaultInputDevice)); }
 
-    Device currentInput() override { return deviceInfo (resolveInput()); }
+    Device currentInput() override { return describeDevice (resolveInput()); }
+
+    Device deviceInfo (const std::string& uid) override
+    {
+        return uid.empty() ? currentInput() : describeDevice (deviceForUID (uid));
+    }
 
     std::vector<AudioApp> audioApps() override
     {
@@ -460,10 +469,22 @@ private:
         return defaultDevice (kAudioHardwarePropertyDefaultInputDevice);
     }
 
-    bool needsInput() const
+    // The device an input channel reads (unknown if it isn't connected)
+    AudioObjectID resolveInputFor (const SourceSpec& s) const
     {
-        return std::any_of (config.sources.begin(), config.sources.end(),
-                            [] (const SourceSpec& s) { return s.kind == SourceKind::input; });
+        return s.deviceUid.empty() ? resolveInput() : deviceForUID (s.deviceUid);
+    }
+
+    // Every input device the channels need, in first-use order
+    std::vector<AudioObjectID> inputDevicesNeeded() const
+    {
+        std::vector<AudioObjectID> list;
+        for (auto& s : config.sources)
+            if (s.kind == SourceKind::input)
+                if (auto dev = resolveInputFor (s); dev != kAudioObjectUnknown
+                                                    && std::find (list.begin(), list.end(), dev) == list.end())
+                    list.push_back (dev);
+        return list;
     }
 
     std::set<std::string> appChannelIds() const
@@ -511,7 +532,7 @@ private:
             bool fallback = false;
             bool rebuild = resolveOutput (fallback) != builtOutput
                         || resolveRecord() != builtRecord
-                        || (needsInput() && resolveInput() != builtInput);
+                        || inputDevicesNeeded() != builtInputs;
 
             // A device's sample rate changed, or it went away
             if (! rebuild && deviceEvent && running)
@@ -596,14 +617,22 @@ private:
             recordNote = " \xc2\xb7 record device is the monitor output, so it's skipped";
         }
 
-        const AudioObjectID input = needsInput() ? resolveInput() : kAudioObjectUnknown;
-        builtInput = input;
+        const auto inputs = inputDevicesNeeded();
+        builtInputs = inputs;
+
+        // A loopback used for both an input channel and the record bus would feed back into itself
+        if (record != kAudioObjectUnknown && std::find (inputs.begin(), inputs.end(), record) != inputs.end())
+        {
+            record = kAudioObjectUnknown;
+            recordNote = " \xc2\xb7 record device is also used for input channels (it would feed back), so it's skipped";
+        }
 
         std::vector<AudioObjectID> subs { output };
         if (record != kAudioObjectUnknown)
             subs.push_back (record);
-        if (input != kAudioObjectUnknown && std::find (subs.begin(), subs.end(), input) == subs.end())
-            subs.push_back (input);
+        for (auto dev : inputs)
+            if (std::find (subs.begin(), subs.end(), dev) == subs.end())
+                subs.push_back (dev);
 
         // 2. Taps, in source order
         const auto procs = listProcesses();
@@ -717,17 +746,14 @@ private:
         chunk = std::clamp ((int) frames, 32, maxBlock);
 
         int inBase = 0, outBase = 0;
-        int inputBase = -1, recordBase = -1;
-        std::vector<int> inputStreams, mainStreams, recordStreams;
+        int recordBase = -1;
+        std::map<AudioObjectID, std::pair<int, std::vector<int>>> inputLayout; // device -> first buffer, streams
+        std::vector<int> mainStreams, recordStreams;
         for (auto dev : subs)
         {
             const auto ins = streamChannels (dev, kAudioObjectPropertyScopeInput);
             const auto outs = streamChannels (dev, kAudioObjectPropertyScopeOutput);
-            if (dev == input)
-            {
-                inputBase = inBase;
-                inputStreams = ins;
-            }
+            inputLayout[dev] = { inBase, ins };
             if (dev == output)
                 mainStreams = outs;
             if (dev == record)
@@ -756,10 +782,13 @@ private:
             const auto& src = config.sources[(size_t) i];
             if (src.kind != SourceKind::input)
                 continue;
-            if (input == kAudioObjectUnknown)
+            const auto dev = resolveInputFor (src);
+            const auto layout = inputLayout.find (dev);
+            if (dev == kAudioObjectUnknown || layout == inputLayout.end())
                 continue; // stays unavailable
-            const ChanRef l = locate (inputStreams, inputBase, src.inputChannel);
-            const ChanRef r = src.stereo ? locate (inputStreams, inputBase, src.inputChannel + 1) : l;
+            const auto& [base, streams] = layout->second;
+            const ChanRef l = locate (streams, base, src.inputChannel);
+            const ChanRef r = src.stereo ? locate (streams, base, src.inputChannel + 1) : l;
             if (l.buffer < 0 || r.buffer < 0)
                 continue;
             inRefL[i] = l;
@@ -980,7 +1009,8 @@ private:
 
     std::vector<AudioObjectID> taps;
     AudioObjectID aggregate = kAudioObjectUnknown;
-    AudioObjectID builtOutput = kAudioObjectUnknown, builtRecord = kAudioObjectUnknown, builtInput = kAudioObjectUnknown;
+    AudioObjectID builtOutput = kAudioObjectUnknown, builtRecord = kAudioObjectUnknown;
+    std::vector<AudioObjectID> builtInputs;
     std::vector<AudioObjectID> listenedDevices;
     Float64 builtRate = 0;
     std::set<AudioObjectID> builtAppProcesses;

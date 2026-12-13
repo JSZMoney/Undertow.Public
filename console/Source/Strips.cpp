@@ -637,13 +637,13 @@ MonitorPanel::MonitorPanel (Mixer& m) : mixer (m)
     addAndMakeVisible (mainMeter);
     addAndMakeVisible (recordMeter);
 
-    for (auto* l : { &outputLabel, &recordLabel, &inputLabel })
+    for (auto* l : { &outputLabel, &recordLabel })
     {
         l->setFont (juce::Font (font (11.0f, true)));
         l->setColour (juce::Label::textColourId, colours::dim);
         addAndMakeVisible (*l);
     }
-    for (auto* b : { &outputBox, &recordBox, &inputBox })
+    for (auto* b : { &outputBox, &recordBox })
         addAndMakeVisible (*b);
 
     setupToggle (printFx, colours::rec);
@@ -687,7 +687,6 @@ void MonitorPanel::paint (juce::Graphics& g)
     g.drawRoundedRectangle (r, 4.0f, 1.0f);
     g.drawHorizontalLine (outputLabel.getY() - 8, r.getX() + 8.0f, r.getRight() - 8.0f);
     g.drawHorizontalLine (recordLabel.getY() - 8, r.getX() + 8.0f, r.getRight() - 8.0f);
-    g.drawHorizontalLine (inputLabel.getY() - 8, r.getX() + 8.0f, r.getRight() - 8.0f);
 
 }
 
@@ -724,10 +723,6 @@ void MonitorPanel::resized()
     printFx.setBounds (rec.removeFromTop (22).removeFromLeft (90));
     rec.removeFromTop (4);
     recordStatus.setBounds (rec);
-
-    r.removeFromTop (18);
-    inputLabel.setBounds (r.removeFromTop (16));
-    inputBox.setBounds (r.removeFromTop (26));
 }
 
 } // namespace ui
