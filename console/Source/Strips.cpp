@@ -420,7 +420,9 @@ SendRow::SendRow (int k) : auxIndex (k)
     slider.setColour (juce::Slider::trackColourId, colours::aux (k));
     slider.setVelocityBasedMode (false);
     slider.setSliderSnapsToMousePosition (false); // drag from the current level, don't jump
-    slider.setTooltip ("Send to AUX " + juce::String (k + 1) + ". Drag to set; double-click to turn off.");
+    slider.setTooltip ("Send a copy to AUX " + juce::String (k + 1) + ". Drag to set; double-click to turn off.\n"
+                       "The channel still plays in the monitor directly too, so at 0 dB with the return at 0 dB you hear it twice "
+                       "(+6 dB). For effects, keep the plug-in 100% wet; to use the aux as a bus, turn off MON on the channel.");
     addAndMakeVisible (slider);
 }
 
@@ -517,9 +519,15 @@ ChannelStrip::ChannelStrip (Mixer::Channel& c, SlotHost& host)
     setupToggle (solo, colours::solo);
     setupToggle (mute, colours::mute);
     setupToggle (rec, colours::rec);
-    solo.setTooltip ("Solo: hear only soloed channels");
-    mute.setTooltip ("Mute: take this channel out of the monitor mix and its sends");
-    rec.setTooltip ("Record: put this channel on the record bus (pre-fader)");
+    setupToggle (mon, colours::accent);
+    solo.setTooltip ("Solo (monitor only): hear just the soloed channels and aux returns. Solo as many as you like.\n"
+                     "Sends and the record bus aren't affected. The SOLO lamp in the monitor section clears them all.");
+    mute.setTooltip ("Mute: take this channel out of the monitor and its sends (REC still records it, pre-fader)");
+    mon.setTooltip ("MON: play this channel straight into the monitor mix.\n"
+                    "Off: you hear it only through its sends (to use an aux as a bus) or not at all; REC still records it.");
+    rec.setTooltip ("REC: put this channel on the record bus (pre-fader), the output other apps record from");
+    mon.onClick = [this] { channel.monitorOn = mon.getToggleState(); if (onChanged) onChanged(); };
+    addAndMakeVisible (mon);
     solo.onClick = [this] { channel.solo = solo.getToggleState(); if (onChanged) onChanged(); };
     mute.onClick = [this] { channel.mute = mute.getToggleState(); if (onChanged) onChanged(); };
     rec.onClick = [this] { channel.rec = rec.getToggleState(); if (onChanged) onChanged(); };
@@ -552,6 +560,7 @@ void ChannelStrip::refreshControls()
     solo.setToggleState (channel.solo.load(), juce::dontSendNotification);
     mute.setToggleState (channel.mute.load(), juce::dontSendNotification);
     rec.setToggleState (channel.rec.load(), juce::dontSendNotification);
+    mon.setToggleState (channel.monitorOn.load(), juce::dontSendNotification);
     fader.setValue (channel.faderDb.load(), juce::dontSendNotification);
     faderValue.setText (dbText (fader.getValue()), juce::dontSendNotification);
     refreshSlots();
@@ -576,7 +585,7 @@ void ChannelStrip::setSubtitle (const juce::String& text)
 
 void ChannelStrip::setSplit (bool split)
 {
-    for (juce::Component* c : { (juce::Component*) &pan, (juce::Component*) &solo, (juce::Component*) &rec })
+    for (juce::Component* c : { (juce::Component*) &pan, (juce::Component*) &solo, (juce::Component*) &rec, (juce::Component*) &mon })
     {
         c->setEnabled (! split);
         c->setAlpha (split ? 0.3f : 1.0f);
@@ -625,14 +634,17 @@ void ChannelStrip::resized()
 
     r.removeFromTop (4);
     outputLabel = r.removeFromTop (16);
-    auto row = r.removeFromTop (54);
+    auto row = r.removeFromTop (50);
     pan.setBounds (row.removeFromLeft (48));
     row.removeFromLeft (6);
-    auto sm = row.removeFromTop (24);
+    auto sm = row.removeFromTop (24).withY (row.getY() + 6);
     solo.setBounds (sm.removeFromLeft (sm.getWidth() / 2).reduced (1, 0));
     mute.setBounds (sm.reduced (1, 0));
-    row.removeFromTop (4);
-    rec.setBounds (row.removeFromTop (22).reduced (1, 0));
+    r.removeFromTop (4);
+    // Where it goes: MON (monitor mix, teal like the monitor) and REC (record bus, orange like it)
+    auto mr = r.removeFromTop (22);
+    mon.setBounds (mr.removeFromLeft (mr.getWidth() / 2).reduced (1, 0));
+    rec.setBounds (mr.reduced (1, 0));
 
     auto bottom = getLocalBounds().reduced (8, 0).withTop (layout::faderTop);
     faderValue.setBounds (bottom.removeFromBottom (24).reduced (0, 3));
@@ -676,6 +688,10 @@ AuxStrip::AuxStrip (int i, Mixer::Aux& a, SlotHost& host)
 
     setupToggle (mute, colours::mute);
     setupToggle (rec, colours::rec);
+    setupToggle (solo, colours::solo);
+    solo.setTooltip ("Solo this return in the monitor (sends and the record bus aren't affected)");
+    solo.onClick = [this] { aux.solo = solo.getToggleState(); if (onChanged) onChanged(); };
+    addAndMakeVisible (solo);
     mute.setTooltip ("Mute this return");
     rec.setTooltip ("Put this return on the record bus (when PRINT FX is on)");
     mute.onClick = [this] { aux.mute = mute.getToggleState(); if (onChanged) onChanged(); };
@@ -703,6 +719,7 @@ void AuxStrip::refreshControls()
 {
     mute.setToggleState (aux.mute.load(), juce::dontSendNotification);
     rec.setToggleState (aux.rec.load(), juce::dontSendNotification);
+    solo.setToggleState (aux.solo.load(), juce::dontSendNotification);
     prePost.setToggleState (aux.preFader.load(), juce::dontSendNotification);
     prePost.setButtonText (aux.preFader ? "PRE-FADER" : "POST-FADER");
     fader.setValue (aux.faderDb.load(), juce::dontSendNotification);
@@ -755,7 +772,9 @@ void AuxStrip::resized()
     r.removeFromTop (8);
     outputLabel = r.removeFromTop (16);
     auto row = r.removeFromTop (22);
-    mute.setBounds (row.removeFromLeft (row.getWidth() / 2).reduced (1, 0));
+    const int third = row.getWidth() / 3;
+    solo.setBounds (row.removeFromLeft (third).reduced (1, 0));
+    mute.setBounds (row.removeFromLeft (third).reduced (1, 0));
     rec.setBounds (row.reduced (1, 0));
 
     auto bottom = getLocalBounds().reduced (8, 0).withTop (layout::faderTop);
@@ -807,6 +826,18 @@ MonitorPanel::MonitorPanel (Mixer& m, SlotHost& host)
     addAndMakeVisible (muteButton);
     addAndMakeVisible (dimButton);
     addAndMakeVisible (monoButton);
+    soloLamp.setColour (juce::TextButton::buttonOnColourId, colours::solo);
+    soloLamp.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
+    soloLamp.setTooltip ("Lit while anything is soloed (you're not hearing the whole mix). Click to clear all solos.");
+    soloLamp.onClick = [this] {
+        mixer.clearSolos();
+        soloLamp.setToggleState (false, juce::dontSendNotification);
+        if (onSolosCleared)
+            onSolosCleared();
+        if (onChanged)
+            onChanged();
+    };
+    addAndMakeVisible (soloLamp);
 
     addAndMakeVisible (mainMeter);
     addAndMakeVisible (recordMeter);
@@ -871,6 +902,9 @@ void MonitorPanel::setRecordFedBy (const juce::String& text)
 
 void MonitorPanel::tickMeters()
 {
+    if (const bool s = mixer.anySoloed(); s != soloLamp.getToggleState())
+        soloLamp.setToggleState (s, juce::dontSendNotification);
+
     const auto [l, r] = mixer.mainMeter.take();
     mainMeter.setPeaks (l, r, mixer.mainMeter.takeOver());
     const auto [rl, rr] = mixer.recordMeter.take();
@@ -915,10 +949,11 @@ void MonitorPanel::resized()
     top.removeFromTop (6);
     auto buttons = top.removeFromTop (26);
     limitLamp.setBounds (mainMeter.getBounds().getX() - 70, volumeValue.getY(), 66, 18);
-    const int bw = buttons.getWidth() / 3;
+    const int bw = buttons.getWidth() / 4;
     muteButton.setBounds (buttons.removeFromLeft (bw).reduced (2, 0));
     dimButton.setBounds (buttons.removeFromLeft (bw).reduced (2, 0));
-    monoButton.setBounds (buttons.reduced (2, 0));
+    monoButton.setBounds (buttons.removeFromLeft (bw).reduced (2, 0));
+    soloLamp.setBounds (buttons.reduced (2, 0));
 
     r.removeFromTop (6);
     monitorInsertsLabel = r.removeFromTop (16);

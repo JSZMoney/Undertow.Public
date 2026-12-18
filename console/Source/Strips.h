@@ -125,7 +125,7 @@ void setupToggle (juce::TextButton&, juce::Colour onColour);
 namespace layout
 {
 constexpr int headerHeight = 50;  // name + subtitle
-constexpr int faderTop = 432;     // where the fader starts (from the strip's top)
+constexpr int faderTop = 458;     // where the fader starts (from the strip's top)
 } // namespace layout
 
 //==============================================================================
@@ -155,7 +155,7 @@ private:
     SlotList slots;
     std::array<std::unique_ptr<SendRow>, Mixer::numAux> sends;
     Knob pan { "PAN" };
-    juce::TextButton solo { "S" }, mute { "M" }, rec { "REC" };
+    juce::TextButton solo { "S" }, mute { "M" }, mon { "MON" }, rec { "REC" };
     juce::Slider fader;
     LevelMeter meter;
     juce::Label faderValue;
@@ -183,7 +183,7 @@ private:
     const int index;
     juce::Label nameLabel, subtitle, fedBy;
     SlotList slots;
-    juce::TextButton prePost, rec { "REC" }, mute { "M" };
+    juce::TextButton prePost, rec { "REC" }, mute { "M" }, solo { "S" };
     juce::Slider fader;
     LevelMeter meter;
     juce::Label faderValue;
@@ -205,15 +205,16 @@ public:
     juce::ComboBox outputBox, recordBox;
     juce::Label recordStatus;
     std::function<void()> onChanged;
+    std::function<void()> onSolosCleared;
 
     static constexpr int width = 270;
 
 private:
     Mixer& mixer;
-    juce::Label title { {}, "MONITOR" }, recordTitle { {}, "RECORD BUS" };
+    juce::Label title { {}, "MONITOR  (what you hear)" }, recordTitle { {}, "RECORD BUS  (what apps record)" };
     juce::Slider volume;
     juce::Label volumeValue;
-    juce::TextButton muteButton { "MUTE" }, dimButton { "DIM" }, monoButton { "MONO" };
+    juce::TextButton muteButton { "MUTE" }, dimButton { "DIM" }, monoButton { "MONO" }, soloLamp { "SOLO" };
     LevelMeter mainMeter, recordMeter;
     SlotList monitorSlots, recordSlots;
     juce::Label outputLabel { {}, "Plays on" }, recordLabel { {}, "Sends to" };

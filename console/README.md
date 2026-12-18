@@ -43,7 +43,19 @@ Each channel strip, top to bottom:
 | **Name** | Click for Rename, Move left/right, Remove. Under it: what the source is (App, Everything else, Virtual · device, input device). The bar on top is green when live, grey when the app isn't running, red when its device isn't connected. |
 | **INSERTS** | **PRE** (preamp slot) + inserts **1-6**, run top to bottom. Click an empty slot to pick a plug-in; click a loaded one to open it; right-click (or Ctrl-click) for Bypass, Replace, Remove. |
 | **SENDS** | **A1-A4**: how much goes to each aux bus. Drag the bar; double-click to turn it off. The colours match the aux returns. |
-| **OUTPUT** | **PAN** (double-click to centre), **S**olo, **M**ute, **REC** (puts the channel on the record bus, pre-fader), and the fader: -inf to +12 dB, double-click for 0 dB, or double-click the number to type a level. |
+| **OUTPUT** | **PAN** (double-click to centre), **S**olo, **M**ute, then where the channel goes: **MON** (teal, like the monitor: straight into the monitor mix) and **REC** (orange, like the record bus: onto the record bus, pre-fader). Then the fader: -inf to +12 dB, double-click for 0 dB, or double-click the number to type a level. |
+
+**Three destinations, colour-coded**: the **monitor** (teal) is what you hear; the **record bus**
+(orange) is what other apps record from; the **aux buses** (blue, violet, amber, pink) are side mixes
+whose returns feed both. A send is a *copy*: the channel still goes to the monitor through MON, so a
+send at 0 dB into a return at 0 dB plays it twice (about +6 dB). That's normal for effects (set
+the reverb or delay to 100% wet). To use an aux as a bus (say, group two apps and compress them
+together), turn **MON** off on those channels so they're only heard through the aux.
+
+**Solo** only changes what you hear: it never touches the sends or the record bus. Solo any number
+of channels and aux returns. While a channel is soloed, the aux returns it sends to stay audible (so
+a soloed vocal keeps its reverb) unless you solo a return yourself. The **SOLO** lamp in the monitor
+section lights while anything is soloed; click it (or Mixer > Clear All Solos, Opt-Cmd K) to clear.
 
 **Virtual channels (V1, V2...)** are like Console's virtual inputs: another app (Ableton,
 Audition...) picks a loopback device as its *output*, and Rack gets it as a channel. Every stereo
@@ -58,8 +70,8 @@ pair of a loopback device is one V channel: channels 1-2 are V1, 3-4 are V2, and
 
 **AUX 1-4** (middle): effect returns, each in its own colour, with 6 inserts (put a reverb, delay...
 here). **FED BY** lists the channels sending to it. **PRE-FADER / POST-FADER** sets whether
-channels send before or after their fader. **RETURN**: mute, **REC** (the return goes on the record
-bus when PRINT FX is on), and the return fader.
+channels send before or after their fader. **RETURN**: **S**olo (monitor only), **M**ute,
+**REC** (the return goes on the record bus when PRINT FX is on), and the return fader.
 
 **Monitor** (right): volume, **MUTE**, **DIM** (-20 dB) and **MONO**, 4 **monitor inserts** (e.g. a
 limiter or room correction on everything you hear), and **Plays on**: your speakers or headphones

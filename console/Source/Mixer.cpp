@@ -222,6 +222,25 @@ void Mixer::removeChannel (int uid)
     }
 }
 
+bool Mixer::anySoloed() const
+{
+    for (auto& c : channels)
+        if (c->solo.load())
+            return true;
+    for (auto& a : aux)
+        if (a->solo.load())
+            return true;
+    return false;
+}
+
+void Mixer::clearSolos()
+{
+    for (auto& c : channels)
+        c->solo = false;
+    for (auto& a : aux)
+        a->solo = false;
+}
+
 void Mixer::relinkStems()
 {
     for (auto& c : channels)
@@ -432,9 +451,17 @@ void Mixer::render (const sysaudio::Block& block) noexcept
         std::fill (a->r.begin(), a->r.begin() + n, 0.0f);
     }
 
-    bool anySolo = false;
+    // Solo is for listening: it only changes the monitor mix, never the sends or the record bus.
+    // Several channels and aux returns can be soloed at once. An unsoloed aux return stays
+    // audible while a channel that sends to it is soloed (so a soloed vocal keeps its reverb),
+    // unless some aux return is itself soloed.
+    bool anySolo = false, anyAuxSolo = false;
     for (auto& c : channels)
-        anySolo = anySolo || c->solo.load (std::memory_order_relaxed);
+        anySolo = anySolo || (c->solo.load (std::memory_order_relaxed) && c->splitter == nullptr);
+    for (auto& a : aux)
+        anyAuxSolo = anyAuxSolo || a->solo.load (std::memory_order_relaxed);
+    anySolo = anySolo || anyAuxSolo;
+    bool auxFedBySolo[numAux] {};
 
     // Channel strips
     for (auto& cp : channels)
@@ -496,7 +523,9 @@ void Mixer::render (const sysaudio::Block& block) noexcept
         }
 
         const float pan = juce::jlimit (-1.0f, 1.0f, c.pan.load (std::memory_order_relaxed));
-        const bool on = ! c.mute.load (std::memory_order_relaxed) && (! anySolo || c.solo.load (std::memory_order_relaxed));
+        const bool muted = c.mute.load (std::memory_order_relaxed);
+        const bool soloed = c.solo.load (std::memory_order_relaxed);
+        const bool on = ! muted && c.monitorOn.load (std::memory_order_relaxed) && (! anySolo || soloed);
         const float panL = pan > 0.0f ? 1.0f - pan : 1.0f;
         const float panR = pan < 0.0f ? 1.0f + pan : 1.0f;
 
@@ -509,7 +538,9 @@ void Mixer::render (const sysaudio::Block& block) noexcept
         {
             auto& a = *aux[(size_t) k];
             const float level = dbToGain (c.sendDb[k].load (std::memory_order_relaxed));
-            const float target = on ? level * (a.preFader.load (std::memory_order_relaxed) ? 1.0f : fader) : 0.0f;
+            const float target = muted ? 0.0f : level * (a.preFader.load (std::memory_order_relaxed) ? 1.0f : fader);
+            if (soloed && target > 0.0f)
+                auxFedBySolo[k] = true;
             if (target == 0.0f && c.gainSend[k] == 0.0f)
                 continue;
             Ramp gs (c.gainSend[k], target, n);
@@ -541,20 +572,22 @@ void Mixer::render (const sysaudio::Block& block) noexcept
     }
 
     // Aux returns
-    for (auto& ap : aux)
+    for (int k = 0; k < numAux; ++k)
     {
-        auto& a = *ap;
+        auto& a = *aux[(size_t) k];
         a.chain->process (a.l.data(), a.r.data(), n);
         const float target = a.mute.load (std::memory_order_relaxed) ? 0.0f : dbToGain (a.faderDb.load (std::memory_order_relaxed));
+        const bool heard = ! anySolo || a.solo.load (std::memory_order_relaxed) || (! anyAuxSolo && auxFedBySolo[k]);
         Ramp g (a.gain, target, n);
+        Ramp gmon (a.gainMon, heard ? 1.0f : 0.0f, n);
         Ramp gr (a.gainRec, print && a.rec.load (std::memory_order_relaxed) ? 1.0f : 0.0f, n);
         for (int i = 0; i < n; ++i)
         {
-            const float v = g.next(), vr = gr.next();
+            const float v = g.next(), vr = gr.next(), vm = gmon.next();
             a.l[(size_t) i] *= v;
             a.r[(size_t) i] *= v;
-            mainL[(size_t) i] += a.l[(size_t) i];
-            mainR[(size_t) i] += a.r[(size_t) i];
+            mainL[(size_t) i] += a.l[(size_t) i] * vm;
+            mainR[(size_t) i] += a.r[(size_t) i] * vm;
             recL[(size_t) i] += a.l[(size_t) i] * vr;
             recR[(size_t) i] += a.r[(size_t) i] * vr;
         }
@@ -621,6 +654,7 @@ std::unique_ptr<juce::XmlElement> Mixer::saveState() const
         e->setAttribute ("mute", c->mute.load());
         e->setAttribute ("solo", c->solo.load());
         e->setAttribute ("rec", c->rec.load());
+        e->setAttribute ("mon", c->monitorOn.load());
         if (c->splitter != nullptr)
             e->setAttribute ("stems", true);
         if (c->source.kind == sysaudio::SourceKind::stem)
@@ -642,6 +676,7 @@ std::unique_ptr<juce::XmlElement> Mixer::saveState() const
         e->setAttribute ("mute", a.mute.load());
         e->setAttribute ("pre", a.preFader.load());
         e->setAttribute ("rec", a.rec.load());
+        e->setAttribute ("solo", a.solo.load());
         e->addChildElement (a.chain->saveState ("CHAIN").release());
     }
     xml->addChildElement (monitorChain->saveState ("MONITORCHAIN").release());
@@ -686,6 +721,7 @@ void Mixer::restoreState (const juce::XmlElement& xml)
         c.mute = e->getBoolAttribute ("mute", false);
         c.solo = e->getBoolAttribute ("solo", false);
         c.rec = e->getBoolAttribute ("rec", true);
+        c.monitorOn = e->getBoolAttribute ("mon", true);
         if (auto* chain = e->getChildByName ("CHAIN"))
             c.chain->restoreState (*chain);
         uidsByPosition.push_back (c.uid);
@@ -738,6 +774,7 @@ void Mixer::restoreState (const juce::XmlElement& xml)
         a.mute = e != nullptr && e->getBoolAttribute ("mute", false);
         a.preFader = e != nullptr && e->getBoolAttribute ("pre", false);
         a.rec = e == nullptr || e->getBoolAttribute ("rec", true);
+        a.solo = e != nullptr && e->getBoolAttribute ("solo", false);
         const juce::XmlElement empty ("CHAIN");
         const auto* chain = e != nullptr ? e->getChildByName ("CHAIN") : nullptr;
         a.chain->restoreState (chain != nullptr ? *chain : empty);

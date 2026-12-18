@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.22)
 # Mac: universal binary, and 14.2 is the first macOS with Core Audio process taps.
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "")
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.2" CACHE STRING "")
-project(UndertowRack VERSION 2.5.0 LANGUAGES C CXX)
+project(UndertowRack VERSION 2.6.0 LANGUAGES C CXX)
 
 if(APPLE)
     enable_language(OBJCXX)

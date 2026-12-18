@@ -268,6 +268,12 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
     wireChain (mixer.getMonitorChain());
     wireChain (mixer.getRecordChain());
     monitor.onChanged = [this] { markDirty(); updateRouting(); };
+    monitor.onSolosCleared = [this] {
+        for (auto& s : strips)
+            s->refreshControls();
+        for (auto& a : auxStrips)
+            a->refreshControls();
+    };
     monitor.outputBox.onChange = [this] {
         const int id = monitor.outputBox.getSelectedId();
         if (id == 1)
@@ -410,7 +416,7 @@ enum : juce::CommandID
     power, addChannel, monitorMute, monitorDim, monitorMono, printFx, closePluginWindows,
     zoomIn, zoomOut, zoomReset, resetPanels, stemsWindow,
     minimise,
-    help, copyUpdateCommand, showSessions, showStems
+    help, copyUpdateCommand, showSessions, showStems, clearSolos
 };
 }
 
@@ -472,6 +478,7 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const juce::String&)
         m.addCommandItem (&commands, cmd::monitorDim);
         m.addCommandItem (&commands, cmd::monitorMono);
         m.addCommandItem (&commands, cmd::printFx);
+        m.addCommandItem (&commands, cmd::clearSolos);
         m.addSeparator();
         m.addCommandItem (&commands, cmd::closePluginWindows);
        #if ! JUCE_MAC
@@ -529,7 +536,7 @@ void MainComponent::getAllCommands (juce::Array<juce::CommandID>& c)
                   cmd::power, cmd::addChannel, cmd::monitorMute, cmd::monitorDim, cmd::monitorMono, cmd::printFx,
                   cmd::closePluginWindows, cmd::zoomIn, cmd::zoomOut, cmd::zoomReset, cmd::resetPanels,
                   cmd::stemsWindow, cmd::minimise, cmd::help, cmd::copyUpdateCommand, cmd::showSessions,
-                  cmd::showStems });
+                  cmd::showStems, cmd::clearSolos });
 }
 
 void MainComponent::getCommandInfo (juce::CommandID id, juce::ApplicationCommandInfo& info)
@@ -624,6 +631,11 @@ void MainComponent::getCommandInfo (juce::CommandID id, juce::ApplicationCommand
             info.setInfo ("Copy Update Command", "Copies the Terminal command that installs the latest version", "Help", 0);
             break;
         case cmd::showSessions: info.setInfo ("Show Sessions Folder", {}, "Help", 0); break;
+        case cmd::clearSolos:
+            info.setInfo ("Clear All Solos", {}, "Mixer", 0);
+            info.setActive (mixer.anySoloed());
+            info.addDefaultKeypress ('k', altCmd);
+            break;
         case cmd::showStems: info.setInfo ("Show Stems Folder", {}, "Help", 0); break;
         default: break;
     }
@@ -678,6 +690,12 @@ bool MainComponent::perform (const InvocationInfo& info)
                 "Quit Rack first; your sessions and settings are kept.\n\n" + juce::String (installCommand), "OK", this);
             break;
         case cmd::showSessions: sessionsFolder().revealToUser(); break;
+        case cmd::clearSolos:
+            mixer.clearSolos();
+            if (monitor.onSolosCleared)
+                monitor.onSolosCleared();
+            markDirty();
+            break;
         case cmd::showStems:
         {
             auto dir = StemsPanel::outputRoot();
@@ -705,7 +723,7 @@ juce::String MainComponent::menuStateKey() const
 {
     juce::String k;
     k << (int) power << (int) mixer.monitorMute.load() << (int) mixer.dim.load() << (int) mixer.mono.load()
-      << (int) mixer.printFx.load() << (int) editorWindows.size() << (int) (stemsWindow != nullptr) << sessionName
+      << (int) mixer.printFx.load() << (int) mixer.anySoloed() << (int) editorWindows.size() << (int) (stemsWindow != nullptr) << sessionName
       << "|" << (getZoom ? getZoom() : 1.0f);
     return k;
 }

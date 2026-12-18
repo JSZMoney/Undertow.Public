@@ -66,6 +66,7 @@ public:
         std::atomic<float> faderDb { 0.0f }, pan { 0.0f }; // pan -1 (left) .. 1 (right)
         std::atomic<float> sendDb[numAux] { { minDb }, { minDb }, { minDb }, { minDb } };
         std::atomic<bool> mute { false }, solo { false }, rec { true };
+        std::atomic<bool> monitorOn { true }; // MON: straight into the monitor mix (off: only via sends / REC)
         Meter meter;
 
         // Live stems. A split channel owns the splitter: its audio (after its inserts and fader)
@@ -91,9 +92,10 @@ public:
         std::atomic<bool> mute { false };
         std::atomic<bool> preFader { false }; // channels send before their fader
         std::atomic<bool> rec { true };       // return goes to the record bus (with Print FX)
+        std::atomic<bool> solo { false };     // monitor-only solo
         Meter meter;
 
-        float gain = 0.0f, gainRec = 0.0f; // audio thread
+        float gain = 0.0f, gainRec = 0.0f, gainMon = 0.0f; // audio thread
         std::vector<float> l, r;
     };
 
@@ -109,6 +111,8 @@ public:
     void moveChannel (int uid, int delta);
     void clearChannels();
     int getNumChannels() const { return (int) channels.size(); }
+    bool anySoloed() const; // any channel or aux return soloed (message thread)
+    void clearSolos();
     Channel& getChannel (int index) { return *channels[(size_t) index]; }
     Channel* findChannel (int uid);
 
