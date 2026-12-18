@@ -41,6 +41,7 @@ const char* kindName (sysaudio::SourceKind k)
     {
         case sysaudio::SourceKind::app: return "app";
         case sysaudio::SourceKind::input: return "input";
+        case sysaudio::SourceKind::stem: return "stem";
         case sysaudio::SourceKind::otherApps: break;
     }
     return "other";
@@ -50,6 +51,7 @@ sysaudio::SourceKind kindFromName (const juce::String& s)
 {
     if (s == "app") return sysaudio::SourceKind::app;
     if (s == "input") return sysaudio::SourceKind::input;
+    if (s == "stem") return sysaudio::SourceKind::stem;
     return sysaudio::SourceKind::otherApps;
 }
 } // namespace
@@ -182,6 +184,7 @@ Mixer::Channel& Mixer::addChannel (const sysaudio::SourceSpec& source, const juc
     {
         const juce::SpinLock::ScopedLockType sl (structureLock);
         channels.push_back (std::move (ch));
+        relinkStems();
     }
     structureChanged();
     return ref;
@@ -189,28 +192,132 @@ Mixer::Channel& Mixer::addChannel (const sysaudio::SourceSpec& source, const juc
 
 void Mixer::removeChannel (int uid)
 {
-    std::unique_ptr<Channel> old;
+    std::vector<std::unique_ptr<Channel>> old;
     {
         const juce::SpinLock::ScopedLockType sl (structureLock);
-        for (auto it = channels.begin(); it != channels.end(); ++it)
-            if ((*it)->uid == uid)
+        for (auto it = channels.begin(); it != channels.end();)
+        {
+            // the channel itself, and its stem channels if it's split
+            if ((*it)->uid == uid || (*it)->stemOf == uid)
             {
-                old = std::move (*it);
-                channels.erase (it);
-                break;
+                old.push_back (std::move (*it));
+                it = channels.erase (it);
             }
+            else
+            {
+                ++it;
+            }
+        }
+        relinkStems();
     }
-    if (old != nullptr)
+    if (! old.empty())
     {
-        old->chain->onSlotAboutToChange = nullptr;
-        old->chain->onSlotChanged = nullptr;
-        old.reset();
+        for (auto& c : old)
+        {
+            c->chain->onSlotAboutToChange = nullptr;
+            c->chain->onSlotChanged = nullptr;
+        }
+        old.clear(); // stops any splitter worker
         structureChanged();
     }
 }
 
+void Mixer::relinkStems()
+{
+    for (auto& c : channels)
+    {
+        c->parent = nullptr;
+        if (c->source.kind == sysaudio::SourceKind::stem)
+            for (auto& p : channels)
+                if (p->uid == c->stemOf)
+                    c->parent = p.get();
+    }
+}
+
+bool Mixer::hasStems (int uid)
+{
+    auto* c = findChannel (uid);
+    return c != nullptr && c->splitter != nullptr;
+}
+
+void Mixer::setStems (int uid, bool on)
+{
+    auto* c = findChannel (uid);
+    if (c == nullptr || c->source.kind == sysaudio::SourceKind::stem || on == (c->splitter != nullptr))
+        return;
+
+    if (! on)
+    {
+        std::unique_ptr<LiveSplitter> old;
+        std::vector<std::unique_ptr<Channel>> stemsGone;
+        {
+            const juce::SpinLock::ScopedLockType sl (structureLock);
+            old = std::move (c->splitter);
+            for (auto it = channels.begin(); it != channels.end();)
+                if ((*it)->stemOf == uid)
+                {
+                    stemsGone.push_back (std::move (*it));
+                    it = channels.erase (it);
+                }
+                else
+                {
+                    ++it;
+                }
+            relinkStems();
+        }
+        for (auto& s : stemsGone)
+        {
+            s->chain->onSlotAboutToChange = nullptr;
+            s->chain->onSlotChanged = nullptr;
+        }
+        stemsGone.clear();
+        old.reset();
+        structureChanged();
+        return;
+    }
+
+    auto splitter = std::make_unique<LiveSplitter> (stemModelFile);
+    splitter->prepare (sampleRate);
+    {
+        const juce::SpinLock::ScopedLockType sl (structureLock);
+        c->splitter = std::move (splitter);
+    }
+    addStemChannels (uid);
+    structureChanged();
+}
+
+void Mixer::addStemChannels (int uid)
+{
+    auto* c = findChannel (uid);
+    if (c == nullptr)
+        return;
+
+    // Vocals, Drums, Bass, Instruments (model order: drums 0, bass 1, other 2, vocals 3)
+    const std::pair<int, const char*> stemList[] { { 3, "Vocals" }, { 0, "Drums" }, { 1, "Bass" }, { 2, "Instruments" } };
+    std::vector<std::unique_ptr<Channel>> fresh;
+    for (auto& [index, name] : stemList)
+    {
+        auto ch = std::make_unique<Channel> (formatManager, nextUid++);
+        ch->source.kind = sysaudio::SourceKind::stem;
+        ch->name = name;
+        ch->stemOf = uid;
+        ch->stemIndex = index;
+        ch->rec = c->rec.load();
+        ch->chain->prepare (sampleRate, blockSize);
+        fresh.push_back (std::move (ch));
+    }
+
+    const juce::SpinLock::ScopedLockType sl (structureLock);
+    auto pos = std::find_if (channels.begin(), channels.end(), [uid] (auto& p) { return p->uid == uid; });
+    channels.insert (pos + 1, std::make_move_iterator (fresh.begin()), std::make_move_iterator (fresh.end()));
+    relinkStems();
+}
+
 void Mixer::moveChannel (int uid, int delta)
 {
+    // Split channels and their stems stay together, in place
+    if (auto* c = findChannel (uid); c == nullptr || c->splitter != nullptr || c->source.kind == sysaudio::SourceKind::stem)
+        return;
     {
         const juce::SpinLock::ScopedLockType sl (structureLock);
         for (size_t i = 0; i < channels.size(); ++i)
@@ -219,6 +326,8 @@ void Mixer::moveChannel (int uid, int delta)
                 const int j = (int) i + delta;
                 if (j < 0 || j >= (int) channels.size())
                     return;
+                if (channels[(size_t) j]->splitter != nullptr || channels[(size_t) j]->source.kind == sysaudio::SourceKind::stem)
+                    return; // don't break up a split group
                 std::swap (channels[i], channels[(size_t) j]);
                 break;
             }
@@ -258,6 +367,8 @@ std::vector<sysaudio::SourceSpec> Mixer::sources()
     {
         if ((int) list.size() >= sysaudio::maxSources)
             break;
+        if (c->source.kind == sysaudio::SourceKind::stem)
+            continue; // fed by the mixer, not the engine
         list.push_back (c->source);
         pendingOrder.push_back (c->uid);
     }
@@ -280,6 +391,8 @@ void Mixer::prepare (double newSampleRate, int maxBlockSize)
     for (auto& c : channels)
     {
         c->chain->prepare (sampleRate, blockSize);
+        if (c->splitter != nullptr)
+            c->splitter->prepare (sampleRate);
         const auto it = std::find (pendingOrder.begin(), pendingOrder.end(), c->uid);
         c->sourceIndex = it != pendingOrder.end() ? (int) (it - pendingOrder.begin()) : -1;
         c->gainL = c->gainR = c->gainRec = 0.0f;
@@ -331,7 +444,21 @@ void Mixer::render (const sysaudio::Block& block) noexcept
         float* r = c.r.data();
 
         const int idx = c.sourceIndex.load (std::memory_order_relaxed);
-        if (idx >= 0 && idx < block.numSources)
+        if (c.source.kind == sysaudio::SourceKind::stem)
+        {
+            const auto* p = c.parent;
+            if (p != nullptr && p->splitter != nullptr && c.stemIndex >= 0)
+            {
+                std::copy (p->splitter->stem (c.stemIndex, 0), p->splitter->stem (c.stemIndex, 0) + n, l);
+                std::copy (p->splitter->stem (c.stemIndex, 1), p->splitter->stem (c.stemIndex, 1) + n, r);
+            }
+            else
+            {
+                std::fill (l, l + n, 0.0f);
+                std::fill (r, r + n, 0.0f);
+            }
+        }
+        else if (idx >= 0 && idx < block.numSources)
         {
             std::copy (block.sourceL[idx], block.sourceL[idx] + n, l);
             std::copy (block.sourceR[idx], block.sourceR[idx] + n, r);
@@ -351,6 +478,23 @@ void Mixer::render (const sysaudio::Block& block) noexcept
         c.chain->process (l, r, n);
 
         const float fader = dbToGain (c.faderDb.load (std::memory_order_relaxed));
+
+        // A split channel: its fader sets the level into the splitter; it isn't heard itself
+        // (solo doesn't cut it, or soloing one of its stems would silence the stems too)
+        if (c.splitter != nullptr)
+        {
+            Ramp feed (c.gainL, c.mute.load (std::memory_order_relaxed) ? 0.0f : fader, n);
+            for (int i = 0; i < n; ++i)
+            {
+                const float g = feed.next();
+                l[i] *= g;
+                r[i] *= g;
+            }
+            c.meter.push (l, r, n);
+            c.splitter->process (l, r, n);
+            continue;
+        }
+
         const float pan = juce::jlimit (-1.0f, 1.0f, c.pan.load (std::memory_order_relaxed));
         const bool on = ! c.mute.load (std::memory_order_relaxed) && (! anySolo || c.solo.load (std::memory_order_relaxed));
         const float panL = pan > 0.0f ? 1.0f - pan : 1.0f;
@@ -477,6 +621,15 @@ std::unique_ptr<juce::XmlElement> Mixer::saveState() const
         e->setAttribute ("mute", c->mute.load());
         e->setAttribute ("solo", c->solo.load());
         e->setAttribute ("rec", c->rec.load());
+        if (c->splitter != nullptr)
+            e->setAttribute ("stems", true);
+        if (c->source.kind == sysaudio::SourceKind::stem)
+        {
+            e->setAttribute ("stemIndex", c->stemIndex);
+            for (size_t p = 0; p < channels.size(); ++p) // parent by position in this list
+                if (channels[p]->uid == c->stemOf)
+                    e->setAttribute ("stemOf", (int) p);
+        }
         e->addChildElement (c->chain->saveState ("CHAIN").release());
     }
 
@@ -515,6 +668,7 @@ void Mixer::restoreState (const juce::XmlElement& xml)
     onStructureChanged = nullptr;
     clearChannels();
 
+    std::vector<int> uidsByPosition;
     for (auto* e : xml.getChildWithTagNameIterator ("CHANNEL"))
     {
         sysaudio::SourceSpec s;
@@ -534,7 +688,43 @@ void Mixer::restoreState (const juce::XmlElement& xml)
         c.rec = e->getBoolAttribute ("rec", true);
         if (auto* chain = e->getChildByName ("CHAIN"))
             c.chain->restoreState (*chain);
+        uidsByPosition.push_back (c.uid);
+
+        if (s.kind == sysaudio::SourceKind::stem)
+        {
+            const int p = e->getIntAttribute ("stemOf", -1);
+            c.stemOf = juce::isPositiveAndBelow (p, (int) uidsByPosition.size()) ? uidsByPosition[(size_t) p] : 0;
+            c.stemIndex = juce::jlimit (0, stems::numSources - 1, e->getIntAttribute ("stemIndex", 0));
+        }
+        if (e->getBoolAttribute ("stems", false))
+        {
+            auto splitter = std::make_unique<LiveSplitter> (stemModelFile);
+            splitter->prepare (sampleRate);
+            const juce::SpinLock::ScopedLockType sl (structureLock);
+            c.splitter = std::move (splitter);
+        }
     }
+    {
+        const juce::SpinLock::ScopedLockType sl (structureLock);
+        // Stem channels whose split channel is gone are dropped
+        channels.erase (std::remove_if (channels.begin(), channels.end(),
+                                        [this] (auto& ch) {
+                                            if (ch->source.kind != sysaudio::SourceKind::stem)
+                                                return false;
+                                            auto* p = findChannel (ch->stemOf);
+                                            return p == nullptr || p->splitter == nullptr;
+                                        }),
+                        channels.end());
+        relinkStems();
+    }
+    // A split channel saved without its stem channels gets fresh ones
+    std::vector<int> needStems;
+    for (auto& ch : channels)
+        if (ch->splitter != nullptr
+            && std::none_of (channels.begin(), channels.end(), [&] (auto& x) { return x->stemOf == ch->uid; }))
+            needStems.push_back (ch->uid);
+    for (int uid : needStems)
+        addStemChannels (uid);
 
     for (int k = 0; k < numAux; ++k)
     {

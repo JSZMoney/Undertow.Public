@@ -1,6 +1,7 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include "LiveStems.h"
 #include "PluginChain.h"
 #include "SystemAudio.h"
 
@@ -67,6 +68,13 @@ public:
         std::atomic<bool> mute { false }, solo { false }, rec { true };
         Meter meter;
 
+        // Live stems. A split channel owns the splitter: its audio (after its inserts and fader)
+        // feeds the splitter instead of the mix. Each stem channel (source kind "stem") reads
+        // stem `stemIndex` (model order: drums, bass, other, vocals) of channel `stemOf`.
+        std::unique_ptr<LiveSplitter> splitter;
+        int stemOf = 0, stemIndex = -1;
+        Channel* parent = nullptr; // resolved from stemOf whenever the channel list changes
+
         // Audio thread only
         std::atomic<int> sourceIndex { -1 };
         float gainL = 0.0f, gainR = 0.0f, gainRec = 0.0f, gainSend[numAux] {};
@@ -103,6 +111,12 @@ public:
     int getNumChannels() const { return (int) channels.size(); }
     Channel& getChannel (int index) { return *channels[(size_t) index]; }
     Channel* findChannel (int uid);
+
+    // Live stems: split a channel into Vocals / Drums / Bass / Instruments channels (inserted
+    // right after it), or undo that. The model file must exist (or the splitter waits for it).
+    void setStems (int uid, bool on);
+    bool hasStems (int uid);
+    juce::File stemModelFile; // set by the app
     Aux& getAux (int index) { return *aux[(size_t) index]; }
     PluginChain& getMonitorChain() { return *monitorChain; }
     PluginChain& getRecordChain() { return *recordChain; }
@@ -134,6 +148,8 @@ public:
 
 private:
     void structureChanged();
+    void relinkStems(); // call with structureLock held
+    void addStemChannels (int uid);
 
     std::vector<std::unique_ptr<Channel>> channels;
     std::array<std::unique_ptr<Aux>, numAux> aux;

@@ -574,6 +574,21 @@ void ChannelStrip::setSubtitle (const juce::String& text)
     subtitle.setText (text, juce::dontSendNotification);
 }
 
+void ChannelStrip::setSplit (bool split)
+{
+    for (juce::Component* c : { (juce::Component*) &pan, (juce::Component*) &solo, (juce::Component*) &rec })
+    {
+        c->setEnabled (! split);
+        c->setAlpha (split ? 0.3f : 1.0f);
+    }
+    for (auto& s : sends)
+    {
+        s->setEnabled (! split);
+        s->setAlpha (split ? 0.3f : 1.0f);
+    }
+    fader.setTooltip (split ? "Level going into the stem split" : juce::String());
+}
+
 void ChannelStrip::tickMeters()
 {
     const auto [l, r] = channel.meter.take();

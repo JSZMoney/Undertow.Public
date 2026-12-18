@@ -288,6 +288,7 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
         markDirty();
     };
 
+    mixer.stemModelFile = StemsPanel::modelFile();
     sessionName = settings.getValue ("session");
     if (auto xml = settings.getXmlValue ("mixer"))
         mixer.restoreState (*xml);
@@ -480,11 +481,31 @@ void MainComponent::refreshEngineInfo()
     }
     statusLabel.setText (status, juce::dontSendNotification);
 
+    // Engine sources skip stem channels, so count only the others
+    int engineIndex = 0;
     for (int i = 0; i < (int) strips.size(); ++i)
     {
-        const auto st = engine->sourceState (i);
-        strips[(size_t) i]->setState (st, strips[(size_t) i]->channel.name + ": " + stateText (st)
-                                              + "\nClick for channel options");
+        auto& strip = *strips[(size_t) i];
+        auto& ch = strip.channel;
+        if (ch.source.kind == sysaudio::SourceKind::stem)
+        {
+            const auto* sp = ch.parent != nullptr ? ch.parent->splitter.get() : nullptr;
+            const bool live = power && sp != nullptr && sp->getState() == LiveSplitter::State::live;
+            const auto st = ! power ? sysaudio::SourceState::off
+                                    : (live ? sysaudio::SourceState::live : sysaudio::SourceState::notRunning);
+            strip.setState (st, ch.name + ": " + (live ? juce::String ("live stem") : juce::String ("waiting for the stem split"))
+                                    + "\nClick for channel options");
+            continue;
+        }
+
+        const auto st = engine->sourceState (engineIndex++);
+        strip.setState (st, ch.name + ": " + stateText (st) + "\nClick for channel options");
+
+        if (ch.splitter != nullptr)
+        {
+            strip.setSubtitle (subtitleFor (ch));
+            strip.setSplit (true);
+        }
     }
 
     juce::String rec;
@@ -751,15 +772,23 @@ void MainComponent::showChannelMenu (int uid)
             source = (d.name.empty() ? juce::String ("Input device (not connected)") : utf8 (d.name)) + ", channel" + (ch->source.stereo ? "s " : " ") + chans;
             break;
         }
+        case sysaudio::SourceKind::stem:
+            source = "Live stem of " + (ch->parent != nullptr ? ch->parent->name : juce::String ("(missing channel)"));
+            break;
     }
+
+    const bool isStem = ch->source.kind == sysaudio::SourceKind::stem;
+    const bool split = ch->splitter != nullptr;
 
     juce::PopupMenu menu;
     menu.addSectionHeader (source);
     menu.addItem (1, "Rename...");
-    menu.addItem (2, "Move left", index > 0);
-    menu.addItem (3, "Move right", index < mixer.getNumChannels() - 1);
+    menu.addItem (2, "Move left", index > 0 && ! isStem && ! split);
+    menu.addItem (3, "Move right", index < mixer.getNumChannels() - 1 && ! isStem && ! split);
     menu.addSeparator();
-    menu.addItem (4, "Remove channel");
+    if (! isStem)
+        menu.addItem (5, split ? "Stop splitting into stems" : "Split into stems (live)...");
+    menu.addItem (4, split ? "Remove channel (and its stems)" : "Remove channel");
 
     juce::Component::SafePointer<MainComponent> safe (this);
     juce::Component* target = index < (int) strips.size() ? (juce::Component*) strips[(size_t) index].get() : this;
@@ -789,10 +818,57 @@ void MainComponent::showChannelMenu (int uid)
         }
         else if (result == 4)
         {
-            safe->closeEditorsFor (c->chain.get());
+            for (int i = 0; i < safe->mixer.getNumChannels(); ++i)
+                if (auto& x = safe->mixer.getChannel (i); x.uid == uid || x.stemOf == uid)
+                    safe->closeEditorsFor (x.chain.get());
             safe->mixer.removeChannel (uid);
         }
+        else if (result == 5)
+        {
+            if (c->splitter != nullptr)
+            {
+                for (int i = 0; i < safe->mixer.getNumChannels(); ++i)
+                    if (auto& x = safe->mixer.getChannel (i); x.stemOf == uid)
+                        safe->closeEditorsFor (x.chain.get());
+                safe->mixer.setStems (uid, false);
+            }
+            else
+            {
+                safe->askToSplit (uid);
+            }
+        }
     });
+}
+
+void MainComponent::askToSplit (int uid)
+{
+    auto* c = mixer.findChannel (uid);
+    if (c == nullptr)
+        return;
+    juce::Component::SafePointer<MainComponent> safe (this);
+    const auto message = juce::String ("Split \"") + c->name + "\" into Vocals, Drums, Bass and Instruments channels, live?\n\n"
+        "The stems play about 5-7 seconds behind the source (the model needs to hear a few seconds of music), "
+        "and it uses a fair share of the CPU. This channel's fader then sets the level going into the split."
+        + (StemsPanel::modelFile().existsAsFile() ? juce::String()
+                                                    : juce::String ("\n\nThe separation model (~170 MB) downloads first."));
+    juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+                                      .withIconType (juce::MessageBoxIconType::QuestionIcon)
+                                      .withTitle ("Live stems")
+                                      .withMessage (message)
+                                      .withButton ("Split")
+                                      .withButton ("Cancel")
+                                      .withAssociatedComponent (this),
+                                  [safe, uid] (int result) {
+                                      if (safe == nullptr || result != 1)
+                                          return;
+                                      if (! StemsPanel::modelFile().existsAsFile())
+                                      {
+                                          safe->showStems ({});
+                                          if (auto* panel = dynamic_cast<StemsPanel*> (safe->stemsWindow->getContentComponent()))
+                                              panel->downloadModel();
+                                      }
+                                      safe->mixer.setStems (uid, true);
+                                  });
 }
 
 //==============================================================================
@@ -932,10 +1008,31 @@ bool MainComponent::chainExists (PluginChain* chain)
 
 juce::String MainComponent::subtitleFor (const Mixer::Channel& ch)
 {
+    if (ch.splitter != nullptr)
+    {
+        if (! power)
+            return "Split into stems (off)";
+        switch (ch.splitter->getState())
+        {
+            case LiveSplitter::State::noModel: return "Stems: waiting for the model";
+            case LiveSplitter::State::loading: return "Stems: loading the model...";
+            case LiveSplitter::State::buffering: return "Stems: listening...";
+            case LiveSplitter::State::live:
+                return "Stems: live, " + juce::String (ch.splitter->getDelaySeconds(), 1) + " s behind";
+            case LiveSplitter::State::tooSlow: return "Stems: this Mac is too slow for live stems";
+            case LiveSplitter::State::error: return "Stems: " + ch.splitter->getError();
+        }
+    }
+
     switch (ch.source.kind)
     {
         case sysaudio::SourceKind::app: return "App";
-        case sysaudio::SourceKind::otherApps: return "Everything else";
+        case sysaudio::SourceKind::otherApps:
+            if (ch.splitter == nullptr)
+                return "Everything else";
+            break;
+        case sysaudio::SourceKind::stem:
+            return "Stem of " + (ch.parent != nullptr ? ch.parent->name : juce::String ("?"));
         case sysaudio::SourceKind::input:
         {
             const auto d = engine->deviceInfo (ch.source.deviceUid);
@@ -961,7 +1058,7 @@ void MainComponent::updateRouting()
         for (int i = 0; i < mixer.getNumChannels(); ++i)
         {
             const auto& ch = mixer.getChannel (i);
-            if (ch.sendDb[k].load() > Mixer::minDb && ! ch.mute.load())
+            if (ch.sendDb[k].load() > Mixer::minDb && ! ch.mute.load() && ch.splitter == nullptr)
                 names.add (ch.name);
         }
         auxStrips[(size_t) k]->setFedBy (list (names, "Nothing yet. Turn up A" + juce::String (k + 1) + " on a channel to send it here."));
@@ -969,7 +1066,7 @@ void MainComponent::updateRouting()
 
     juce::StringArray recNames;
     for (int i = 0; i < mixer.getNumChannels(); ++i)
-        if (mixer.getChannel (i).rec.load())
+        if (mixer.getChannel (i).rec.load() && mixer.getChannel (i).splitter == nullptr)
             recNames.add (mixer.getChannel (i).name);
     if (mixer.printFx.load())
         for (int k = 0; k < Mixer::numAux; ++k)

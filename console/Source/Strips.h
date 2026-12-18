@@ -140,6 +140,7 @@ public:
     void refreshControls(); // from the model (after a session load etc.)
     void setState (sysaudio::SourceState, const juce::String& detail);
     void setSubtitle (const juce::String&);
+    void setSplit (bool); // split into live stems: only the fader (level into the split) applies
     void tickMeters();
 
     Mixer::Channel& channel;

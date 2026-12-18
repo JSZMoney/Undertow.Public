@@ -77,6 +77,16 @@ several can be queued. The stems are saved as 24-bit WAVs at the song's own samp
 (Meta's HTDemucs v4, ~170 MB) from this repo's `rack-models` release; it then runs entirely on your
 Mac. You can also start splitting from Terminal: `open -a "Undertow Rack" --args --split song.mp3`.
 
+**Live stems**: click a channel's name and choose **Split into stems (live)...**. Four channels
+(**Vocals, Drums, Bass, Instruments**) appear right after it, each with its own inserts, sends, pan,
+solo/mute, REC and fader, so you can e.g. mute the vocals or put a plug-in on the drums of whatever
+is playing. The split channel itself goes quiet; its fader sets the level going into the split. The
+stems play a few seconds behind the music (the model has to hear a little of what comes next): about
+5 s on a fast Mac. Rack times the model when the split starts and uses a longer step on slower Macs
+(up to ~10 s behind); the channel shows the current delay. Video playing in that app won't line up
+with the stems. Choose **Stop splitting into stems** to undo. Uses the same model as STEMS (downloads
+it if needed), and a fair amount of CPU.
+
 **Sizing**: drag the window edges; drag the thin gap between any two channel strips to make all
 strips wider or narrower; drag the gaps left of the aux returns and left of the monitor section to
 resize those. **Zoom** (top bar, or Cmd + / Cmd - / Cmd 0) scales everything from 75% to 150%; its menu
@@ -117,6 +127,6 @@ On Linux the app builds with a stand-in engine that feeds test tones, for checki
 Source layout: `SystemAudio_mac.mm` (taps, inputs and outputs joined in one private aggregate device),
 `SystemAudio_stub.cpp` (non-Mac stand-in), `Mixer.*` (channels, aux, monitor, record bus, sessions),
 `PluginChain.*` (insert slots), `PluginScanner.*` (out-of-process scan), `Strips.*` (Console-style
-widgets), `StemsPanel.*` (file stem splitting), `stems/` (HTDemucs separation via ONNX Runtime; checked
+widgets), `StemsPanel.*` (file stem splitting), `LiveStems.*` (live stem splitting), `stems/` (HTDemucs separation via ONNX Runtime; checked
 against the official PyTorch demucs by `.github/workflows/rack-models.yml`), `MainComponent.*` /
 `Main.cpp` (window).

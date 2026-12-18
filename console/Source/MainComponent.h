@@ -51,6 +51,7 @@ private:
     void wireChain (PluginChain&);
     void showAddMenu();
     void showChannelMenu (int uid);
+    void askToSplit (int uid);
     juce::String defaultInputName (int channel, bool stereo) const;
     int preferredWidth() const;
 

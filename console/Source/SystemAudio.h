@@ -39,7 +39,8 @@ enum class SourceKind
 {
     app,       // one app (with its helper processes)
     otherApps, // everything that isn't an app channel (and isn't this app)
-    input      // a hardware input: one channel, or a stereo pair
+    input,     // a hardware input: one channel, or a stereo pair
+    stem       // a live stem of another mixer channel (not an engine source; the mixer feeds it)
 };
 
 struct SourceSpec

@@ -24,6 +24,7 @@ public:
     void fileDragExit (const juce::StringArray&) override { dragOver = false; repaint(); }
 
     void addFiles (const juce::Array<juce::File>&);
+    void downloadModel() { if (! modelFile().existsAsFile()) startDownload(); }
     static juce::File modelFile();
     static juce::File outputRoot();
 
