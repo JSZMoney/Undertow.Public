@@ -17,7 +17,10 @@
 #import <Foundation/Foundation.h>
 
 #include <libproc.h>
+#include <mach/mach_time.h>
 #include <unistd.h>
+
+#include <atomic>
 
 #include <algorithm>
 #include <cmath>
@@ -342,6 +345,15 @@ public:
             if (auto engine = weak.lock(); engine && *engine)
                 (*engine)->scheduleCheck (true);
         };
+
+        overloadListener = ^(UInt32, const AudioObjectPropertyAddress*) {
+            if (auto engine = weak.lock(); engine && *engine)
+                ++(*engine)->overloadCount;
+        };
+
+        mach_timebase_info_data_t tb {};
+        mach_timebase_info (&tb);
+        ticksToSeconds = tb.denom != 0 ? (double) tb.numer / (double) tb.denom * 1.0e-9 : 1.0e-9;
     }
 
     ~MacEngine() override
@@ -435,6 +447,8 @@ public:
     std::string status() const override { return statusText; }
     bool isRunning() const override { return running; }
     bool isRecording() const override { return running && recordActive; }
+    float takeDspLoad() override { return dspLoad.exchange (0.0f); }
+    int dropouts() const override { return overloadCount; }
 
     SourceState sourceState (int index) const override
     {
@@ -814,6 +828,14 @@ private:
         if (err != noErr)
             return fail ("Couldn't start audio (error " + std::to_string ((int) err) + ").");
 
+        // Count dropouts: macOS reports when our callback ran late
+        overloadCount = 0;
+        {
+            auto a = addr (kAudioDeviceProcessorOverload);
+            AudioObjectAddPropertyListenerBlock (aggregate, &a, dispatch_get_main_queue(), overloadListener);
+        }
+        bufferSeconds = (double) chunk / rate;
+
         // Rebuild if a device's sample rate changes or it goes away
         listenedDevices = subs;
         for (auto dev : listenedDevices)
@@ -844,6 +866,12 @@ private:
                 AudioObjectRemovePropertyListenerBlock (dev, &a, dispatch_get_main_queue(), deviceListener);
             }
         listenedDevices.clear();
+
+        if (aggregate != kAudioObjectUnknown)
+        {
+            auto a = addr (kAudioDeviceProcessorOverload);
+            AudioObjectRemovePropertyListenerBlock (aggregate, &a, dispatch_get_main_queue(), overloadListener);
+        }
 
         if (aggregate != kAudioObjectUnknown && procID != nullptr)
         {
@@ -919,6 +947,7 @@ private:
     {
         if (out == nullptr || out->mNumberBuffers == 0)
             return;
+        const uint64_t startTicks = mach_absolute_time();
 
         for (UInt32 b = 0; b < out->mNumberBuffers; ++b)
             if (out->mBuffers[b].mData != nullptr)
@@ -997,6 +1026,15 @@ private:
                 write (out, recRefR.buffer >= 0 ? recRefR : recRefL, offset, n, outRecR);
             }
         }
+
+        // Share of this buffer's duration we used
+        if (frames > 0 && bufferSeconds > 0.0)
+        {
+            const double used = (double) (mach_absolute_time() - startTicks) * ticksToSeconds;
+            const float load = (float) (used / (bufferSeconds * (double) frames / (double) chunk));
+            float cur = dspLoad.load (std::memory_order_relaxed);
+            while (load > cur && ! dspLoad.compare_exchange_weak (cur, load, std::memory_order_relaxed)) {}
+        }
     }
 
     //==========================================================================
@@ -1027,8 +1065,12 @@ private:
     float* srcR[maxSources] = {};
     float *outMainL = nullptr, *outMainR = nullptr, *outRecL = nullptr, *outRecR = nullptr;
 
+    std::atomic<float> dspLoad { 0.0f };
+    int overloadCount = 0;
+    double bufferSeconds = 0.0, ticksToSeconds = 1.0e-9;
+
     std::shared_ptr<MacEngine*> alive = std::make_shared<MacEngine*> (this);
-    AudioObjectPropertyListenerBlock systemListener = nil, deviceListener = nil;
+    AudioObjectPropertyListenerBlock systemListener = nil, deviceListener = nil, overloadListener = nil;
 };
 
 } // namespace

@@ -44,12 +44,14 @@ public:
 class LevelMeter final : public juce::Component
 {
 public:
-    void setPeaks (float left, float right); // linear, called ~30 times a second
+    void setPeaks (float left, float right, bool over = false); // linear, ~30 times a second
     void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override { clipTicks = 0; repaint(); }
 
 private:
     float shown[2] {}, hold[2] {};
     int holdTicks[2] {};
+    int clipTicks = 0; // red light on top while > 0 (set when the signal reached 0 dBFS)
 };
 
 //==============================================================================
@@ -215,7 +217,8 @@ private:
     SlotList monitorSlots, recordSlots;
     juce::Label outputLabel { {}, "Plays on" }, recordLabel { {}, "Sends to" };
     juce::TextButton printFx { "PRINT FX" };
-    juce::Label recordFedBy;
+    juce::Label recordFedBy, limitLamp, recordLimitLamp;
+    int limitHold = 0, recordLimitHold = 0;
     juce::Rectangle<int> monitorInsertsLabel, recordInsertsLabel;
 };
 

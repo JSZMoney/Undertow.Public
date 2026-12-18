@@ -34,7 +34,6 @@ struct Ramp
     }
 };
 
-float safe (float v) noexcept { return std::isfinite (v) ? juce::jlimit (-1.0f, 1.0f, v) : 0.0f; }
 
 const char* kindName (sysaudio::SourceKind k)
 {
@@ -66,6 +65,62 @@ void Mixer::Meter::push (const float* l, const float* r, int n) noexcept
     }
     bumpMax (left, std::isfinite (pl) ? pl : 0.0f);
     bumpMax (right, std::isfinite (pr) ? pr : 0.0f);
+    if (pl >= 1.0f || pr >= 1.0f)
+        over.store (true, std::memory_order_relaxed);
+}
+
+void Mixer::Limiter::prepare (double sr)
+{
+    look = juce::jmax (8, (int) std::round (0.0015 * sr));
+    release = 1.0f - std::exp (-1.0f / (float) (0.08 * sr)); // ~80 ms
+    delayL.assign ((size_t) look, 0.0f);
+    delayR.assign ((size_t) look, 0.0f);
+    minHist.assign ((size_t) look + 1, 1.0f); // one longer than the delay, so the gain is down in time
+    avgHist.assign ((size_t) look, 1.0f);
+    avgSum = (double) look;
+    pos = minPos = 0;
+    held = 1.0f;
+}
+
+void Mixer::Limiter::process (float* l, float* r, int n) noexcept
+{
+    if (delayL.empty())
+        return;
+    float most = 0.0f;
+    const int window = look + 1;
+    for (int i = 0; i < n; ++i)
+    {
+        float a = std::isfinite (l[i]) ? l[i] : 0.0f;
+        float b = std::isfinite (r[i]) ? r[i] : 0.0f;
+        const float peak = std::max (std::abs (a), std::abs (b));
+        minHist[(size_t) minPos] = peak > ceiling ? ceiling / peak : 1.0f;
+        minPos = (minPos + 1) % window;
+
+        float m = 1.0f;
+        for (int k = 0; k < window; ++k)
+            m = std::min (m, minHist[(size_t) k]);
+
+        held = m < held ? m : held + (m - held) * release;
+
+        avgSum += (double) held - (double) avgHist[(size_t) pos];
+        avgHist[(size_t) pos] = held;
+        const float g = (float) (avgSum / (double) look);
+
+        const float dl = delayL[(size_t) pos], dr = delayR[(size_t) pos];
+        delayL[(size_t) pos] = a;
+        delayR[(size_t) pos] = b;
+        pos = (pos + 1) % look;
+
+        l[i] = juce::jlimit (-1.0f, 1.0f, dl * g);
+        r[i] = juce::jlimit (-1.0f, 1.0f, dr * g);
+        most = std::max (most, 1.0f - g);
+    }
+    if (most > 0.0f)
+    {
+        const float db = -juce::Decibels::gainToDecibels (1.0f - most, -100.0f);
+        float cur = reductionDb.load (std::memory_order_relaxed);
+        while (db > cur && ! reductionDb.compare_exchange_weak (cur, db, std::memory_order_relaxed)) {}
+    }
 }
 
 std::pair<float, float> Mixer::Meter::take() noexcept
@@ -98,6 +153,8 @@ Mixer::Mixer()
         aux[(size_t) i] = std::make_unique<Aux> (formatManager);
         aux[(size_t) i]->name = "AUX " + juce::String (i + 1);
     }
+    mainLimiter.prepare (sampleRate);
+    recordLimiter.prepare (sampleRate);
     monitorChain = std::make_unique<PluginChain> (formatManager, busSlots);
     recordChain = std::make_unique<PluginChain> (formatManager, busSlots);
 
@@ -236,6 +293,8 @@ void Mixer::prepare (double newSampleRate, int maxBlockSize)
     }
     monitorChain->prepare (sampleRate, blockSize);
     recordChain->prepare (sampleRate, blockSize);
+    mainLimiter.prepare (sampleRate);
+    recordLimiter.prepare (sampleRate);
     gainMain = 0.0f;
 }
 
@@ -371,19 +430,16 @@ void Mixer::render (const sysaudio::Block& block) noexcept
         float a = mainL[(size_t) i], b = mainR[(size_t) i];
         if (monoSum)
             a = b = 0.5f * (a + b);
-        block.mainL[i] = safe (a * g);
-        block.mainR[i] = safe (b * g);
+        block.mainL[i] = std::isfinite (a) ? a * g : 0.0f;
+        block.mainR[i] = std::isfinite (b) ? b * g : 0.0f;
     }
     mainMeter.push (block.mainL, block.mainR, n);
+    mainLimiter.process (block.mainL, block.mainR, n);
 
     // Record bus
     recordChain->process (recL.data(), recR.data(), n);
-    for (int i = 0; i < n; ++i)
-    {
-        recL[(size_t) i] = safe (recL[(size_t) i]);
-        recR[(size_t) i] = safe (recR[(size_t) i]);
-    }
     recordMeter.push (recL.data(), recR.data(), n);
+    recordLimiter.process (recL.data(), recR.data(), n);
     if (block.recordL != nullptr && block.recordR != nullptr)
     {
         std::copy (recL.begin(), recL.begin() + n, block.recordL);

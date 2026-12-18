@@ -265,8 +265,24 @@ void MainComponent::refreshEngineInfo()
     if (engine == nullptr)
         return;
 
-    statusLabel.setText (utf8 (engine->status()), juce::dontSendNotification);
-    statusLabel.setColour (juce::Label::textColourId, engine->isRunning() ? colours::accent : colours::dim);
+    juce::String status = utf8 (engine->status());
+    if (engine->isRunning())
+    {
+        const float load = engine->takeDspLoad();
+        const int drops = engine->dropouts();
+        status << juce::String::fromUTF8 ("  \xc2\xb7  DSP ") << juce::roundToInt (load * 100.0f) << "%";
+        if (drops > 0)
+            status << juce::String::fromUTF8 ("  \xc2\xb7  ") << drops << (drops == 1 ? " dropout" : " dropouts");
+        statusLabel.setTooltip ("DSP: how much of each audio buffer's time the mixer and plug-ins use (peak over the last second). "
+                                "Near or over 100% means crackles.\nDropouts: times macOS reported the audio arriving late "
+                                "since Power was turned on.");
+        statusLabel.setColour (juce::Label::textColourId, drops > 0 || load > 0.8f ? colours::solo : colours::accent);
+    }
+    else
+    {
+        statusLabel.setColour (juce::Label::textColourId, colours::dim);
+    }
+    statusLabel.setText (status, juce::dontSendNotification);
 
     for (int i = 0; i < (int) strips.size(); ++i)
     {

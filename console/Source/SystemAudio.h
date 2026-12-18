@@ -123,6 +123,12 @@ public:
     virtual SourceState sourceState (int index) const = 0;
     virtual bool isRecording() const = 0;           // the record device is in the route
 
+    // Diagnostics for crackles: the share of each buffer's time spent processing (peak since
+    // the last call; 1.0 = no time to spare), and how many times macOS reported the audio
+    // callback running late (each one is an audible dropout) since Power was turned on.
+    virtual float takeDspLoad() = 0;
+    virtual int dropouts() const = 0;
+
     // Called (message thread) when devices, apps or status change.
     std::function<void()> onChange;
 };

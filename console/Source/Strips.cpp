@@ -259,8 +259,12 @@ juce::Font ConsoleLook::getLabelFont (juce::Label& l)
 }
 
 //==============================================================================
-void LevelMeter::setPeaks (float left, float right)
+void LevelMeter::setPeaks (float left, float right, bool over)
 {
+    if (over)
+        clipTicks = 30 * 4; // stays lit ~4 s (click the meter to clear)
+    else if (clipTicks > 0 && --clipTicks == 0)
+        repaint();
     const float in[2] { meterPos (left), meterPos (right) };
     bool changed = false;
     for (int i = 0; i < 2; ++i)
@@ -314,6 +318,12 @@ void LevelMeter::paint (juce::Graphics& g)
     g.setColour (colours::text.withAlpha (0.25f));
     const float zero = area.getBottom() - (60.0f / 66.0f) * h;
     g.drawHorizontalLine ((int) zero, area.getX(), area.getRight());
+
+    if (clipTicks > 0) // reached 0 dBFS
+    {
+        g.setColour (colours::mute);
+        g.fillRoundedRectangle (area.withHeight (5.0f), 1.5f);
+    }
 }
 
 //==============================================================================
@@ -567,7 +577,7 @@ void ChannelStrip::setSubtitle (const juce::String& text)
 void ChannelStrip::tickMeters()
 {
     const auto [l, r] = channel.meter.take();
-    meter.setPeaks (l, r);
+    meter.setPeaks (l, r, channel.meter.takeOver());
 }
 
 void ChannelStrip::paint (juce::Graphics& g)
@@ -696,7 +706,7 @@ void AuxStrip::setFedBy (const juce::String& text)
 void AuxStrip::tickMeters()
 {
     const auto [l, r] = aux.meter.take();
-    meter.setPeaks (l, r);
+    meter.setPeaks (l, r, aux.meter.takeOver());
 }
 
 void AuxStrip::paint (juce::Graphics& g)
@@ -805,6 +815,16 @@ MonitorPanel::MonitorPanel (Mixer& m, SlotHost& host)
 
     setupSmallText (recordFedBy);
     addAndMakeVisible (recordFedBy);
+
+    for (auto* l : { &limitLamp, &recordLimitLamp })
+    {
+        l->setFont (juce::Font (font (10.0f, true)));
+        l->setJustificationType (juce::Justification::centred);
+        l->setText ("LIMIT", juce::dontSendNotification);
+        l->setTooltip ("Lights when the mix would go over 0 dBFS and the safety limiter turns the peaks down "
+                       "(shows by how much). If it's lit a lot, turn something down.");
+        addAndMakeVisible (*l);
+    }
     setupSmallText (recordStatus);
     addAndMakeVisible (recordStatus);
 
@@ -837,9 +857,24 @@ void MonitorPanel::setRecordFedBy (const juce::String& text)
 void MonitorPanel::tickMeters()
 {
     const auto [l, r] = mixer.mainMeter.take();
-    mainMeter.setPeaks (l, r);
+    mainMeter.setPeaks (l, r, mixer.mainMeter.takeOver());
     const auto [rl, rr] = mixer.recordMeter.take();
-    recordMeter.setPeaks (rl, rr);
+    recordMeter.setPeaks (rl, rr, mixer.recordMeter.takeOver());
+
+    // Limiter lamps: lit while the safety limiter is turning peaks down
+    auto lamp = [] (juce::Label& label, float db, int& hold) {
+        if (db > 0.1f)
+            hold = 30;
+        else if (hold > 0)
+            --hold;
+        const bool on = hold > 0;
+        label.setColour (juce::Label::backgroundColourId, on ? colours::mute : colours::slot.darker (0.2f));
+        label.setColour (juce::Label::textColourId, on ? juce::Colours::black : colours::dim);
+        label.setText (on ? "LIMIT " + juce::String (-juce::jmax (db, 0.1f), 1) : juce::String ("LIMIT"),
+                       juce::dontSendNotification);
+    };
+    lamp (limitLamp, mixer.mainLimiter.takeReductionDb(), limitHold);
+    lamp (recordLimitLamp, mixer.recordLimiter.takeReductionDb(), recordLimitHold);
 }
 
 void MonitorPanel::paint (juce::Graphics& g)
@@ -864,6 +899,7 @@ void MonitorPanel::resized()
     volumeValue.setBounds (top.removeFromTop (20));
     top.removeFromTop (6);
     auto buttons = top.removeFromTop (26);
+    limitLamp.setBounds (mainMeter.getBounds().getX() - 70, volumeValue.getY(), 66, 18);
     const int bw = buttons.getWidth() / 3;
     muteButton.setBounds (buttons.removeFromLeft (bw).reduced (2, 0));
     dimButton.setBounds (buttons.removeFromLeft (bw).reduced (2, 0));
@@ -887,7 +923,9 @@ void MonitorPanel::resized()
     recordInsertsLabel = rec.removeFromTop (16);
     recordSlots.setBounds (rec.removeFromTop (recordSlots.preferredHeight()));
     rec.removeFromTop (4);
-    printFx.setBounds (rec.removeFromTop (24).removeFromLeft (92));
+    auto fxRow = rec.removeFromTop (24);
+    printFx.setBounds (fxRow.removeFromLeft (92));
+    recordLimitLamp.setBounds (fxRow.removeFromRight (70).reduced (0, 3));
     r.removeFromTop (rec.getY() - r.getY());
     r.removeFromTop (6);
     auto to = r.removeFromTop (26);

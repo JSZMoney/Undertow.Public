@@ -29,8 +29,28 @@ public:
     struct Meter
     {
         std::atomic<float> left { 0.0f }, right { 0.0f };
+        std::atomic<bool> over { false }; // reached 0 dBFS since the last takeOver()
         void push (const float* l, const float* r, int n) noexcept;
         std::pair<float, float> take() noexcept; // peak since the last take
+        bool takeOver() noexcept { return over.exchange (false); }
+    };
+
+    // Stereo-linked lookahead peak limiter for the outputs: overs are turned down smoothly
+    // (about 1.5 ms ahead) instead of being chopped off at 0 dBFS.
+    struct Limiter
+    {
+        void prepare (double sampleRate);
+        void process (float* l, float* r, int n) noexcept;
+        float takeReductionDb() noexcept { return reductionDb.exchange (0.0f); }
+
+        static constexpr float ceiling = 0.966f; // -0.3 dBFS
+        std::atomic<float> reductionDb { 0.0f }; // most gain reduction since the last take
+
+    private:
+        int look = 64, pos = 0, minPos = 0;
+        float release = 0.0f, held = 1.0f;
+        double avgSum = 0.0;
+        std::vector<float> delayL, delayR, minHist, avgHist;
     };
 
     struct Channel
@@ -94,7 +114,8 @@ public:
     // Monitor and record
     std::atomic<float> monitorDb { 0.0f };
     std::atomic<bool> monitorMute { false }, dim { false }, mono { false }, printFx { true };
-    Meter mainMeter, recordMeter;
+    Meter mainMeter, recordMeter; // pre-limiter, so they show what the limiter caught
+    Limiter mainLimiter, recordLimiter;
     static constexpr float dimDb = -20.0f;
 
     // Devices, saved with sessions (the engine Config is built from these)

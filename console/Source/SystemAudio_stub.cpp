@@ -76,6 +76,8 @@ public:
     }
     bool isRunning() const override { return thread.joinable(); }
     bool isRecording() const override { return thread.joinable() && ! config.recordUid.empty(); }
+    float takeDspLoad() override { return load.exchange (0.0f); }
+    int dropouts() const override { return 0; }
 
     SourceState sourceState (int i) const override
     {
@@ -166,7 +168,12 @@ private:
                 b.recordL = rl.data();
                 b.recordR = rr.data();
             }
+            const auto t0 = std::chrono::steady_clock::now();
             callback.render (b);
+            const double used = std::chrono::duration<double> (std::chrono::steady_clock::now() - t0).count();
+            const float l = (float) (used / (block / rate));
+            if (l > load.load())
+                load.store (l);
 
             next += std::chrono::microseconds ((long long) (1.0e6 * block / rate));
             std::this_thread::sleep_until (next);
@@ -177,6 +184,7 @@ private:
     Config config;
     bool prepared = false;
     std::atomic<bool> quit { false };
+    std::atomic<float> load { 0.0f };
     std::thread thread;
     static constexpr double rate = 48000.0;
     static constexpr int block = 512;
