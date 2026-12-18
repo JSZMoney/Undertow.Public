@@ -34,6 +34,17 @@ public:
         settings = std::make_unique<juce::PropertiesFile> (options);
 
         mainWindow = std::make_unique<MainWindow> (getApplicationName(), *settings);
+
+        // "Undertow Rack --split song1.mp3 song2.wav": open the Stems window with those files
+        const auto args = juce::StringArray::fromTokens (commandLine, true);
+        if (const int i = args.indexOf ("--split"); i >= 0)
+        {
+            juce::Array<juce::File> files;
+            for (int k = i + 1; k < args.size(); ++k)
+                files.add (juce::File (args[k].unquoted()));
+            if (auto* mc = dynamic_cast<MainComponent*> (mainWindow->getContentComponent()))
+                mc->showStems (files);
+        }
     }
 
     void shutdown() override

@@ -18,6 +18,7 @@ public:
     void resized() override;
 
     void saveSettings();
+    void showStems (const juce::Array<juce::File>& filesToSplit = {});
 
 private:
     // Engine
@@ -74,7 +75,7 @@ private:
     juce::String sessionName;
 
     // Top bar
-    juce::TextButton powerButton { "POWER" }, sessionButton, scanButton { "Plug-ins..." };
+    juce::TextButton powerButton { "POWER" }, sessionButton, scanButton { "Plug-ins..." }, stemsButton { "STEMS" };
     juce::Label titleLabel { {}, "UNDERTOW RACK" }, statusLabel;
 
     // Strips
@@ -90,7 +91,7 @@ private:
     std::string shownDefaultOut, shownDefaultIn;
 
     std::map<std::pair<PluginChain*, int>, std::unique_ptr<juce::DocumentWindow>> editorWindows;
-    std::unique_ptr<juce::DocumentWindow> scannerWindow;
+    std::unique_ptr<juce::DocumentWindow> scannerWindow, stemsWindow;
     std::unique_ptr<juce::AlertWindow> textDialog;
     juce::TooltipWindow tooltips { this, 600 };
 

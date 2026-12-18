@@ -39,6 +39,13 @@ jobs:
         run: |
           mkdir out stage
           cp -R "build/UndertowRack_artefacts/Release/Undertow Rack.app" stage/
+          # The stem separator needs ONNX Runtime inside the bundle, found through @rpath
+          APP="stage/Undertow Rack.app"
+          ls "$APP/Contents/Frameworks/" || { echo "::error::ONNX Runtime missing from the app bundle"; exit 1; }
+          otool -L "$APP/Contents/MacOS/Undertow Rack" | grep onnxruntime | tee /dev/stderr | grep -q "@rpath/libonnxruntime" \
+            || { echo "::error::app doesn't link ONNX Runtime through @rpath"; exit 1; }
+          otool -l "$APP/Contents/MacOS/Undertow Rack" | grep -A2 LC_RPATH | grep -q "@executable_path/../Frameworks" \
+            || { echo "::error::app has no @executable_path/../Frameworks rpath"; exit 1; }
           # Ad-hoc sign so Apple Silicon will run it
           codesign --force --deep --sign - "stage/Undertow Rack.app"
           ditto -c -k --sequesterRsrc --keepParent "stage/Undertow Rack.app" out/UndertowRack-macOS.zip

@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.22)
 # Mac: universal binary, and 14.2 is the first macOS with Core Audio process taps.
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "")
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.2" CACHE STRING "")
-project(UndertowRack VERSION 2.1.0 LANGUAGES C CXX)
+project(UndertowRack VERSION 2.2.0 LANGUAGES C CXX)
 
 if(APPLE)
     enable_language(OBJCXX)
@@ -53,7 +53,46 @@ target_sources(UndertowRack PRIVATE
     Source/Mixer.cpp
     Source/PluginChain.cpp
     Source/PluginScanner.cpp
-    Source/Strips.cpp)
+    Source/StemsPanel.cpp
+    Source/Strips.cpp
+    Source/stems/StemSeparator.cpp)
+
+# ONNX Runtime (MIT) runs the stem-separation model. The prebuilt library is downloaded at
+# configure time and, on the Mac, copied into the app bundle's Frameworks folder.
+set(ORT_VERSION 1.20.1)
+if(APPLE)
+    set(ORT_PKG onnxruntime-osx-universal2-${ORT_VERSION})
+else()
+    set(ORT_PKG onnxruntime-linux-x64-${ORT_VERSION})
+endif()
+set(ORT_DIR "${CMAKE_BINARY_DIR}/${ORT_PKG}")
+if(NOT EXISTS "${ORT_DIR}/include/onnxruntime_cxx_api.h")
+    file(DOWNLOAD "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/${ORT_PKG}.tgz"
+         "${CMAKE_BINARY_DIR}/${ORT_PKG}.tgz" STATUS ORT_STATUS)
+    list(GET ORT_STATUS 0 ORT_CODE)
+    if(NOT ORT_CODE EQUAL 0)
+        message(FATAL_ERROR "Couldn't download ONNX Runtime: ${ORT_STATUS}")
+    endif()
+    file(ARCHIVE_EXTRACT INPUT "${CMAKE_BINARY_DIR}/${ORT_PKG}.tgz" DESTINATION "${CMAKE_BINARY_DIR}")
+endif()
+target_include_directories(UndertowRack PRIVATE "${ORT_DIR}/include")
+
+if(APPLE)
+    set(ORT_LIB_NAME libonnxruntime.${ORT_VERSION}.dylib)
+    target_link_libraries(UndertowRack PRIVATE "${ORT_DIR}/lib/${ORT_LIB_NAME}")
+    set_target_properties(UndertowRack PROPERTIES
+        BUILD_WITH_INSTALL_RPATH ON
+        INSTALL_RPATH "@executable_path/../Frameworks")
+    # Bundle the library and make sure the app finds it through @rpath
+    add_custom_command(TARGET UndertowRack POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_CONTENT_DIR:UndertowRack>/Frameworks"
+        COMMAND ${CMAKE_COMMAND} -E copy "${ORT_DIR}/lib/${ORT_LIB_NAME}" "$<TARGET_BUNDLE_CONTENT_DIR:UndertowRack>/Frameworks/"
+        COMMAND sh -c "id=$(otool -D \"$1\" | tail -1); [ \"$id\" = \"@rpath/$2\" ] || install_name_tool -change \"$id\" \"@rpath/$2\" \"$0\"" "$<TARGET_FILE:UndertowRack>" "${ORT_DIR}/lib/${ORT_LIB_NAME}" "${ORT_LIB_NAME}"
+        VERBATIM)
+else()
+    target_link_libraries(UndertowRack PRIVATE "${ORT_DIR}/lib/libonnxruntime.so")
+    set_target_properties(UndertowRack PROPERTIES BUILD_RPATH "${ORT_DIR}/lib")
+endif()
 
 if(APPLE)
     target_sources(UndertowRack PRIVATE Source/SystemAudio_mac.mm)
@@ -78,6 +117,7 @@ target_compile_definitions(UndertowRack PRIVATE
 target_link_libraries(UndertowRack
     PRIVATE
         juce::juce_audio_utils
+        juce::juce_cryptography
     PUBLIC
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags)

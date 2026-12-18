@@ -70,6 +70,13 @@ limiter or room correction on everything you hear), and **Plays on**: your speak
 on: channels with their inserts, plus aux returns that have REC on. Off: channels dry. "On it" lists
 what's being recorded.
 
+**STEMS** (top): split songs into **Vocals, Drums, Bass and Instruments**, plus an **Instrumental**
+(everything but the vocals). Drop files onto the window or choose them (WAV, AIFF, MP3, M4A, FLAC...);
+several can be queued. The stems are saved as 24-bit WAVs at the song's own sample rate in
+**Music > Undertow Rack Stems > (song name)**. The first time, Rack downloads the separation model
+(Meta's HTDemucs v4, ~170 MB) from this repo's `rack-models` release; it then runs entirely on your
+Mac. You can also start splitting from Terminal: `open -a "Undertow Rack" --args --split song.mp3`.
+
 **Sessions** (top): Save, Save as..., New, Load and Delete named setups. Everything is also
 remembered between launches. Closing the window quits the app.
 
@@ -103,4 +110,6 @@ On Linux the app builds with a stand-in engine that feeds test tones, for checki
 Source layout: `SystemAudio_mac.mm` (taps, inputs and outputs joined in one private aggregate device),
 `SystemAudio_stub.cpp` (non-Mac stand-in), `Mixer.*` (channels, aux, monitor, record bus, sessions),
 `PluginChain.*` (insert slots), `PluginScanner.*` (out-of-process scan), `Strips.*` (Console-style
-widgets), `MainComponent.*` / `Main.cpp` (window).
+widgets), `StemsPanel.*` (file stem splitting), `stems/` (HTDemucs separation via ONNX Runtime; checked
+against the official PyTorch demucs by `.github/workflows/rack-models.yml`), `MainComponent.*` /
+`Main.cpp` (window).

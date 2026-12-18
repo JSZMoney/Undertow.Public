@@ -1,5 +1,6 @@
 #include "MainComponent.h"
 #include "PluginScanner.h"
+#include "StemsPanel.h"
 
 using ui::utf8;
 namespace colours = ui::colours;
@@ -98,6 +99,9 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
     scanButton.onClick = [this] { showScanner(); };
     scanButton.setTooltip ("Scan for AU and VST3 plug-ins");
     addAndMakeVisible (scanButton);
+    stemsButton.onClick = [this] { showStems ({}); };
+    stemsButton.setTooltip ("Split songs into vocals, drums, bass and instruments");
+    addAndMakeVisible (stemsButton);
 
     // Channels
     channelView.setViewedComponent (&channelArea, false);
@@ -181,6 +185,7 @@ MainComponent::~MainComponent()
     mixer.knownPlugins.removeChangeListener (this);
     closeAllEditors();
     scannerWindow.reset();
+    stemsWindow.reset();
     textDialog.reset();
     strips.clear();
     setLookAndFeel (nullptr);
@@ -213,6 +218,8 @@ void MainComponent::resized()
     bar.removeFromLeft (12);
     titleLabel.setBounds (bar.removeFromLeft (150));
     scanButton.setBounds (bar.removeFromRight (96));
+    bar.removeFromRight (8);
+    stemsButton.setBounds (bar.removeFromRight (80));
     bar.removeFromRight (8);
     sessionButton.setBounds (bar.removeFromRight (200));
     bar.removeFromRight (12);
@@ -782,6 +789,19 @@ void MainComponent::showScanner()
     juce::Component::SafePointer<MainComponent> safe (this);
     scannerWindow = std::make_unique<ToolWindow> ("Plug-ins", list, true,
         [safe] { if (safe != nullptr) safe->scannerWindow.reset(); });
+}
+
+void MainComponent::showStems (const juce::Array<juce::File>& filesToSplit)
+{
+    if (stemsWindow == nullptr)
+    {
+        juce::Component::SafePointer<MainComponent> safe (this);
+        stemsWindow = std::make_unique<ToolWindow> ("Stems", new StemsPanel(), false,
+            [safe] { if (safe != nullptr) safe->stemsWindow.reset(); });
+    }
+    stemsWindow->toFront (true);
+    if (auto* panel = dynamic_cast<StemsPanel*> (stemsWindow->getContentComponent()); panel != nullptr && ! filesToSplit.isEmpty())
+        panel->addFiles (filesToSplit);
 }
 
 //==============================================================================
