@@ -77,6 +77,13 @@ several can be queued. The stems are saved as 24-bit WAVs at the song's own samp
 (Meta's HTDemucs v4, ~170 MB) from this repo's `rack-models` release; it then runs entirely on your
 Mac. You can also start splitting from Terminal: `open -a "Undertow Rack" --args --split song.mp3`.
 
+**Sizing**: drag the window edges; drag the thin gap between any two channel strips to make all
+strips wider or narrower; drag the gaps left of the aux returns and left of the monitor section to
+resize those. **Zoom** (top bar, or Cmd + / Cmd - / Cmd 0) scales everything from 75% to 150%; its menu
+also resets panel sizes. Plug-in windows get a bar with **BYPASS** and, for VST3 plug-ins, a **size**
+menu; plug-ins that allow it can be resized by dragging the window edge (many also have their own size
+control, like Plugin Alliance's "100 %").
+
 **Sessions** (top): Save, Save as..., New, Load and Delete named setups. Everything is also
 remembered between launches. Closing the window quits the app.
 

@@ -20,6 +20,25 @@ public:
     void saveSettings();
     void showStems (const juce::Array<juce::File>& filesToSplit = {});
 
+    // Zoom, provided by the window's ZoomWrapper
+    std::function<float()> getZoom;
+    std::function<void (float)> onZoom;
+    void zoomChanged();
+
+    // A thin draggable bar between panels (strips, aux section, monitor section)
+    class Divider final : public juce::Component, public juce::SettableTooltipClient
+    {
+    public:
+        Divider() { setMouseCursor (juce::MouseCursor::LeftRightResizeCursor); setRepaintsOnMouseActivity (true); }
+        std::function<void()> onStart;
+        std::function<void (int dx)> onDrag;
+        std::function<void()> onEnd;
+        void paint (juce::Graphics&) override;
+        void mouseDown (const juce::MouseEvent&) override { if (onStart) onStart(); }
+        void mouseDrag (const juce::MouseEvent& e) override { if (onDrag) onDrag (e.getDistanceFromDragStartX()); }
+        void mouseUp (const juce::MouseEvent&) override { if (onEnd) onEnd(); }
+    };
+
 private:
     // Engine
     void applyEngineConfig();
@@ -75,7 +94,14 @@ private:
     juce::String sessionName;
 
     // Top bar
-    juce::TextButton powerButton { "POWER" }, sessionButton, scanButton { "Plug-ins..." }, stemsButton { "STEMS" };
+    juce::TextButton powerButton { "POWER" }, sessionButton, scanButton { "Plug-ins..." }, stemsButton { "STEMS" }, zoomButton;
+    void showZoomMenu();
+
+    // Panel widths (dragged with the dividers, saved in the settings)
+    int channelWidth = 132, auxWidth = 120, monitorWidth = 270, dragStart = 0;
+    std::vector<std::unique_ptr<Divider>> stripDividers;
+    Divider auxDivider, monitorDivider;
+    void layoutWidthsChanged();
     juce::Label titleLabel { {}, "UNDERTOW RACK" }, statusLabel;
 
     // Strips

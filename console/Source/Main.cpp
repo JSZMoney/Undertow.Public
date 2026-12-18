@@ -2,6 +2,85 @@
 #include "MainComponent.h"
 #include "PluginScanner.h"
 
+// Holds the main mixer and zooms it (75-150%) with a transform, so the whole UI scales.
+// The window follows: zoomed size = mixer size x zoom.
+class ZoomWrapper final : public juce::Component, private juce::ComponentListener
+{
+    juce::PropertiesFile& settings; // before main, which uses it
+
+public:
+    explicit ZoomWrapper (juce::PropertiesFile& s) : settings (s), main (s)
+    {
+        zoom = clampZoom ((float) settings.getDoubleValue ("zoom", 1.0));
+        main.getZoom = [this] { return zoom; };
+        main.onZoom = [this] (float z) { setZoom (z); };
+        addAndMakeVisible (main);
+        main.addComponentListener (this);
+        main.setTransform (juce::AffineTransform::scale (zoom));
+        setSize (juce::roundToInt ((float) main.getWidth() * zoom), juce::roundToInt ((float) main.getHeight() * zoom));
+        setWantsKeyboardFocus (true);
+    }
+
+    ~ZoomWrapper() override { main.removeComponentListener (this); }
+
+    MainComponent main;
+
+    void setZoom (float z)
+    {
+        z = clampZoom (z);
+        if (z == zoom)
+            return;
+        zoom = z;
+        settings.setValue ("zoom", (double) zoom);
+        main.setTransform (juce::AffineTransform::scale (zoom));
+        updating = true;
+        setSize (juce::roundToInt ((float) main.getWidth() * zoom), juce::roundToInt ((float) main.getHeight() * zoom));
+        updating = false;
+        main.zoomChanged();
+    }
+
+    void resized() override
+    {
+        if (updating)
+            return;
+        updating = true;
+        main.setBounds (0, 0, juce::roundToInt ((float) getWidth() / zoom), juce::roundToInt ((float) getHeight() / zoom));
+        updating = false;
+    }
+
+    // Cmd + / Cmd - / Cmd 0
+    bool keyPressed (const juce::KeyPress& k) override
+    {
+        if (! k.getModifiers().isCommandDown())
+            return false;
+        const auto c = k.getTextCharacter();
+        if (c == '=' || c == '+' || k.getKeyCode() == '=')
+            setZoom (zoom + 0.1f);
+        else if (c == '-' || k.getKeyCode() == '-')
+            setZoom (zoom - 0.1f);
+        else if (c == '0' || k.getKeyCode() == '0')
+            setZoom (1.0f);
+        else
+            return false;
+        return true;
+    }
+
+private:
+    static float clampZoom (float z) { return juce::jlimit (0.75f, 1.5f, std::round (z * 20.0f) / 20.0f); }
+
+    void componentMovedOrResized (juce::Component&, bool, bool wasResized) override
+    {
+        if (! wasResized || updating)
+            return;
+        updating = true;
+        setSize (juce::roundToInt ((float) main.getWidth() * zoom), juce::roundToInt ((float) main.getHeight() * zoom));
+        updating = false;
+    }
+
+    float zoom = 1.0f;
+    bool updating = false;
+};
+
 class UndertowRackApplication final : public juce::JUCEApplication
 {
 public:
@@ -42,8 +121,8 @@ public:
             juce::Array<juce::File> files;
             for (int k = i + 1; k < args.size(); ++k)
                 files.add (juce::File (args[k].unquoted()));
-            if (auto* mc = dynamic_cast<MainComponent*> (mainWindow->getContentComponent()))
-                mc->showStems (files);
+            if (auto* zw = dynamic_cast<ZoomWrapper*> (mainWindow->getContentComponent()))
+                zw->main.showStems (files);
         }
     }
 
@@ -70,9 +149,9 @@ private:
                               DocumentWindow::closeButton | DocumentWindow::minimiseButton)
         {
             setUsingNativeTitleBar (true);
-            setContentOwned (new MainComponent (settings), true);
+            setContentOwned (new ZoomWrapper (settings), true);
             setResizable (true, false);
-            setResizeLimits (900, 700, 6000, 2000);
+            setResizeLimits (640, 480, 8000, 3000);
             centreWithSize (getWidth(), getHeight());
             setVisible (true);
         }

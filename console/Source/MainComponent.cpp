@@ -43,6 +43,110 @@ private:
     std::function<void()> closeHandler;
 };
 
+// A plug-in editor with a slim bar on top: bypass, and (VST3) a size menu. The window can be
+// dragged bigger/smaller when the plug-in allows it.
+class PluginWindowContent final : public juce::Component, private juce::ComponentListener, private juce::Timer
+{
+public:
+    PluginWindowContent (juce::AudioProcessorEditor* ed, PluginChain& c, int s, bool canScale)
+        : editor (ed), chain (c), slot (s)
+    {
+        ui::setupToggle (bypass, colours::bypass);
+        bypass.setButtonText ("BYPASS");
+        bypass.setToggleState (chain.isBypassed (slot), juce::dontSendNotification);
+        bypass.onClick = [this] { chain.setBypassed (slot, bypass.getToggleState()); };
+        addAndMakeVisible (bypass);
+
+        if (canScale)
+        {
+            for (int pct : { 75, 100, 125, 150, 200 })
+                size.addItem (juce::String (pct) + "%", pct);
+            size.setSelectedId (100, juce::dontSendNotification);
+            size.onChange = [this] { editor->setScaleFactor ((float) size.getSelectedId() / 100.0f); };
+            size.setTooltip ("Plug-in window size");
+            addAndMakeVisible (size);
+        }
+        hint.setText (editor->isResizable() ? "Drag the window edge to resize"
+                                            : (canScale ? "" : "Size: use the plug-in's own size control, if it has one"),
+                      juce::dontSendNotification);
+        hint.setColour (juce::Label::textColourId, colours::dim);
+        hint.setFont (juce::Font (juce::FontOptions (11.0f)));
+        addAndMakeVisible (hint);
+
+        addAndMakeVisible (*editor);
+        editor->addComponentListener (this);
+        fitToEditor();
+        startTimerHz (4);
+    }
+
+    ~PluginWindowContent() override
+    {
+        editor->removeComponentListener (this);
+        editor.reset();
+    }
+
+    bool isResizable() const { return editor->isResizable(); }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (colours::strip);
+    }
+
+    void resized() override
+    {
+        auto bar = getLocalBounds().removeFromTop (barHeight).reduced (6, 4);
+        bypass.setBounds (bar.removeFromLeft (76));
+        bar.removeFromLeft (8);
+        if (size.isVisible())
+        {
+            size.setBounds (bar.removeFromLeft (84));
+            bar.removeFromLeft (8);
+        }
+        hint.setBounds (bar);
+
+        if (! updating && editor->isResizable())
+        {
+            updating = true;
+            editor->setBounds (0, barHeight, getWidth(), juce::jmax (40, getHeight() - barHeight));
+            updating = false;
+        }
+        else
+        {
+            editor->setTopLeftPosition (0, barHeight);
+        }
+    }
+
+private:
+    static constexpr int barHeight = 30;
+
+    void fitToEditor()
+    {
+        updating = true;
+        setSize (juce::jmax (300, editor->getWidth()), editor->getHeight() + barHeight);
+        editor->setTopLeftPosition (0, barHeight);
+        updating = false;
+    }
+
+    void componentMovedOrResized (juce::Component&, bool, bool wasResized) override
+    {
+        if (wasResized && ! updating)
+            fitToEditor(); // the plug-in changed its own size
+    }
+
+    void timerCallback() override
+    {
+        bypass.setToggleState (chain.isBypassed (slot), juce::dontSendNotification);
+    }
+
+    std::unique_ptr<juce::AudioProcessorEditor> editor;
+    PluginChain& chain;
+    const int slot;
+    juce::TextButton bypass;
+    juce::ComboBox size;
+    juce::Label hint;
+    bool updating = false;
+};
+
 juce::String stateText (sysaudio::SourceState s)
 {
     switch (s)
@@ -66,9 +170,41 @@ struct InputChoice
 } // namespace
 
 //==============================================================================
+void MainComponent::Divider::paint (juce::Graphics& g)
+{
+    if (isMouseOverOrDragging())
+    {
+        g.setColour (colours::accent.withAlpha (0.8f));
+        g.fillRoundedRectangle (getLocalBounds().toFloat().withSizeKeepingCentre (3.0f, (float) getHeight() - 8.0f), 1.5f);
+    }
+}
+
 MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
 {
     setLookAndFeel (&look);
+
+    channelWidth = juce::jlimit (112, 240, settings.getIntValue ("channelWidth", channelWidth));
+    auxWidth = juce::jlimit (100, 220, settings.getIntValue ("auxWidth", auxWidth));
+    monitorWidth = juce::jlimit (240, 440, settings.getIntValue ("monitorWidth", monitorWidth));
+
+    zoomButton.setTooltip ("Zoom the whole window (Cmd + / Cmd - / Cmd 0)");
+    zoomButton.onClick = [this] { showZoomMenu(); };
+    addAndMakeVisible (zoomButton);
+
+    auxDivider.setTooltip ("Drag to resize the aux returns");
+    auxDivider.onStart = [this] { dragStart = auxWidth; };
+    auxDivider.onDrag = [this] (int dx) {
+        auxWidth = juce::jlimit (100, 220, dragStart - dx / Mixer::numAux);
+        layoutWidthsChanged();
+    };
+    monitorDivider.setTooltip ("Drag to resize the monitor section");
+    monitorDivider.onStart = [this] { dragStart = monitorWidth; };
+    monitorDivider.onDrag = [this] (int dx) {
+        monitorWidth = juce::jlimit (240, 440, dragStart - dx);
+        layoutWidthsChanged();
+    };
+    addAndMakeVisible (auxDivider);
+    addAndMakeVisible (monitorDivider);
 
     // Plug-in list, scanned out of process
     if (auto xml = settings.getXmlValue ("knownPlugins"))
@@ -164,6 +300,7 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
     for (auto& a : auxStrips)
         a->refreshControls();
     updateSessionButton();
+    zoomChanged();
 
     power = settings.getBoolValue ("power", false);
     powerButton.setToggleState (power, juce::dontSendNotification);
@@ -203,11 +340,52 @@ void MainComponent::paint (juce::Graphics& g)
 
 int MainComponent::preferredWidth() const
 {
-    const int channelsWidth = juce::jmax (2, (int) strips.size()) * ui::ChannelStrip::width + addColumnWidth;
-    const int want = 16 + channelsWidth + 10 + Mixer::numAux * ui::AuxStrip::width + 6 + ui::MonitorPanel::width;
+    const int channelsWidth = juce::jmax (2, (int) strips.size()) * channelWidth + addColumnWidth;
+    const int want = 16 + channelsWidth + 10 + Mixer::numAux * auxWidth + 6 + monitorWidth;
     const auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay();
-    const int maxW = display != nullptr ? display->userArea.getWidth() - 40 : 1600;
-    return juce::jlimit (900, juce::jmax (900, maxW), want);
+    const float zoom = getZoom ? getZoom() : 1.0f;
+    const int maxW = display != nullptr ? (int) ((float) (display->userArea.getWidth() - 40) / zoom) : 1600;
+    return juce::jlimit (700, juce::jmax (700, maxW), want);
+}
+
+void MainComponent::layoutWidthsChanged()
+{
+    settings.setValue ("channelWidth", channelWidth);
+    settings.setValue ("auxWidth", auxWidth);
+    settings.setValue ("monitorWidth", monitorWidth);
+    resized();
+}
+
+void MainComponent::zoomChanged()
+{
+    zoomButton.setButtonText (juce::String (juce::roundToInt ((getZoom ? getZoom() : 1.0f) * 100.0f)) + "%");
+}
+
+void MainComponent::showZoomMenu()
+{
+    const float current = getZoom ? getZoom() : 1.0f;
+    juce::PopupMenu menu;
+    menu.addSectionHeader ("Zoom (Cmd + / Cmd - / Cmd 0)");
+    for (int pct : { 75, 85, 100, 115, 125, 135, 150 })
+        menu.addItem (pct, juce::String (pct) + "%", true, juce::roundToInt (current * 100.0f) == pct);
+    menu.addSeparator();
+    menu.addItem (1, "Reset panel sizes");
+    juce::Component::SafePointer<MainComponent> safe (this);
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (zoomButton), [safe] (int r) {
+        if (safe == nullptr || r == 0)
+            return;
+        if (r == 1)
+        {
+            safe->channelWidth = 132;
+            safe->auxWidth = 120;
+            safe->monitorWidth = 270;
+            safe->layoutWidthsChanged();
+        }
+        else if (safe->onZoom)
+        {
+            safe->onZoom ((float) r / 100.0f);
+        }
+    });
 }
 
 void MainComponent::resized()
@@ -221,24 +399,35 @@ void MainComponent::resized()
     bar.removeFromRight (8);
     stemsButton.setBounds (bar.removeFromRight (80));
     bar.removeFromRight (8);
+    zoomButton.setBounds (bar.removeFromRight (62));
+    bar.removeFromRight (8);
     sessionButton.setBounds (bar.removeFromRight (200));
     bar.removeFromRight (12);
     statusLabel.setBounds (bar);
 
     r = r.reduced (8, 8);
-    monitor.setBounds (r.removeFromRight (ui::MonitorPanel::width));
-    r.removeFromRight (6);
+    // Keep at least ~one channel visible: shrink the right-hand sections if the window is narrow
+    const int rightWanted = monitorWidth + 8 + Mixer::numAux * auxWidth + 10;
+    const int squeeze = juce::jmax (0, rightWanted - (r.getWidth() - channelWidth - addColumnWidth));
+    const int monW = juce::jmax (200, monitorWidth - squeeze);
+    monitor.setBounds (r.removeFromRight (monW));
+    monitorDivider.setBounds (r.removeFromRight (8));
     for (int k = Mixer::numAux - 1; k >= 0; --k)
-        auxStrips[(size_t) k]->setBounds (r.removeFromRight (ui::AuxStrip::width).withTrimmedBottom (10));
-    r.removeFromRight (10);
+        auxStrips[(size_t) k]->setBounds (r.removeFromRight (auxWidth).withTrimmedBottom (10));
+    auxDivider.setBounds (r.removeFromRight (10));
     channelView.setBounds (r);
 
     const int h = r.getHeight() - 10;
     int x = 0;
-    for (auto& s : strips)
+    for (size_t i = 0; i < strips.size(); ++i)
     {
-        s->setBounds (x, 0, ui::ChannelStrip::width, h);
-        x += ui::ChannelStrip::width;
+        strips[i]->setBounds (x, 0, channelWidth, h);
+        x += channelWidth;
+        if (i < stripDividers.size())
+        {
+            stripDividers[i]->setBounds (x - 4, 0, 8, h);
+            stripDividers[i]->toFront (false);
+        }
     }
     addButton.setBounds (x + 4, 0, addColumnWidth - 8, h);
     channelArea.setSize (x + addColumnWidth, h);
@@ -399,6 +588,21 @@ void MainComponent::rebuildStrips()
         wireChain (*ch.chain);
         channelArea.addAndMakeVisible (*strip);
         strips.push_back (std::move (strip));
+    }
+
+    // A divider at each strip's right edge: drag to make all channel strips wider/narrower
+    stripDividers.clear();
+    for (size_t i = 0; i < strips.size(); ++i)
+    {
+        auto d = std::make_unique<Divider>();
+        d->setTooltip ("Drag to resize the channel strips");
+        d->onStart = [this] { dragStart = channelWidth; };
+        d->onDrag = [this, i] (int dx) {
+            channelWidth = juce::jlimit (112, 240, dragStart + dx / (int) (i + 1));
+            layoutWidthsChanged();
+        };
+        channelArea.addAndMakeVisible (*d);
+        stripDividers.push_back (std::move (d));
     }
 
     if (getWidth() > 0 && getWidth() < preferredWidth())
@@ -677,14 +881,16 @@ void MainComponent::openEditor (PluginChain& chain, int slot, const juce::String
     juce::AudioProcessorEditor* editor = plugin->hasEditor() ? plugin->createEditorIfNeeded() : nullptr;
     if (editor == nullptr)
         editor = new juce::GenericAudioProcessorEditor (*plugin);
+    const bool canScale = plugin->getPluginDescription().pluginFormatName == "VST3";
+    auto* content = new PluginWindowContent (editor, chain, slot, canScale);
 
     const bool hasPreamp = chain.getNumSlots() == Mixer::channelSlots;
     const juce::String where = hasPreamp && slot == 0 ? juce::String ("Preamp")
                                                       : "Insert " + juce::String (hasPreamp ? slot : slot + 1);
     juce::Component::SafePointer<MainComponent> safe (this);
     auto* chainPtr = &chain;
-    editorWindows[key] = std::make_unique<ToolWindow> (owner + juce::String::fromUTF8 (" \xc2\xb7 ") + where + ": " + plugin->getName(), editor,
-                                                       editor->isResizable(),
+    editorWindows[key] = std::make_unique<ToolWindow> (owner + juce::String::fromUTF8 (" \xc2\xb7 ") + where + ": " + plugin->getName(), content,
+                                                       content->isResizable(),
                                                        [safe, chainPtr, slot] { if (safe != nullptr) safe->closeEditor (chainPtr, slot); });
 }
 
@@ -796,8 +1002,9 @@ void MainComponent::showStems (const juce::Array<juce::File>& filesToSplit)
     if (stemsWindow == nullptr)
     {
         juce::Component::SafePointer<MainComponent> safe (this);
-        stemsWindow = std::make_unique<ToolWindow> ("Stems", new StemsPanel(), false,
+        stemsWindow = std::make_unique<ToolWindow> ("Stems", new StemsPanel(), true,
             [safe] { if (safe != nullptr) safe->stemsWindow.reset(); });
+        stemsWindow->setResizeLimits (460, 330, 1600, 1200);
     }
     stemsWindow->toFront (true);
     if (auto* panel = dynamic_cast<StemsPanel*> (stemsWindow->getContentComponent()); panel != nullptr && ! filesToSplit.isEmpty())
