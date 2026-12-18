@@ -94,6 +94,12 @@ also resets panel sizes. Plug-in windows get a bar with **BYPASS** and, for VST3
 menu; plug-ins that allow it can be resized by dragging the window edge (many also have their own size
 control, like Plugin Alliance's "100 %").
 
+**Menu bar**: **File** (new/open/save/delete sessions, Split Songs into Stems... Cmd O), **Mixer**
+(Power Shift-Cmd P, Add Channel Cmd T, monitor Mute Shift-Cmd M / Dim Shift-Cmd D / Mono, Print FX,
+Close All Plug-in Windows Opt-Cmd W), **View** (zoom, reset panel sizes), **Window** (Minimize Cmd M,
+Stems, open plug-in windows) and **Help** (this guide, **Copy Update Command**, show the sessions and
+stems folders). **Plug-ins...** (Cmd ,) and About are in the Undertow Rack menu.
+
 **Sessions** (top): Save, Save as..., New, Load and Delete named setups. Everything is also
 remembered between launches. Closing the window quits the app.
 

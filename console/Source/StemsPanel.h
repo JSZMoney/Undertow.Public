@@ -24,6 +24,7 @@ public:
     void fileDragExit (const juce::StringArray&) override { dragOver = false; repaint(); }
 
     void addFiles (const juce::Array<juce::File>&);
+    void chooseFiles();
     void downloadModel() { if (! modelFile().existsAsFile()) startDownload(); }
     static juce::File modelFile();
     static juce::File outputRoot();
@@ -33,7 +34,6 @@ private:
     class SplitJob;
 
     void timerCallback() override;
-    void chooseFiles();
     void startNext();
     void startDownload();
     void updateUi();

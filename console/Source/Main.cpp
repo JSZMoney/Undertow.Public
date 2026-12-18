@@ -48,23 +48,6 @@ public:
         updating = false;
     }
 
-    // Cmd + / Cmd - / Cmd 0
-    bool keyPressed (const juce::KeyPress& k) override
-    {
-        if (! k.getModifiers().isCommandDown())
-            return false;
-        const auto c = k.getTextCharacter();
-        if (c == '=' || c == '+' || k.getKeyCode() == '=')
-            setZoom (zoom + 0.1f);
-        else if (c == '-' || k.getKeyCode() == '-')
-            setZoom (zoom - 0.1f);
-        else if (c == '0' || k.getKeyCode() == '0')
-            setZoom (1.0f);
-        else
-            return false;
-        return true;
-    }
-
 private:
     static float clampZoom (float z) { return juce::jlimit (0.75f, 1.5f, std::round (z * 20.0f) / 20.0f); }
 
@@ -149,11 +132,31 @@ private:
                               DocumentWindow::closeButton | DocumentWindow::minimiseButton)
         {
             setUsingNativeTitleBar (true);
-            setContentOwned (new ZoomWrapper (settings), true);
+            auto* zw = new ZoomWrapper (settings);
+            setContentOwned (zw, true);
+
+            // Menu bar and its keyboard shortcuts
+            auto& main = zw->main;
+           #if JUCE_MAC
+            const auto extras = main.appleMenuExtras();
+            juce::MenuBarModel::setMacMainMenu (&main, &extras);
+           #else
+            setMenuBar (&main);
+           #endif
+            addKeyListener (main.commands.getKeyMappings());
             setResizable (true, false);
             setResizeLimits (640, 480, 8000, 3000);
             centreWithSize (getWidth(), getHeight());
             setVisible (true);
+        }
+
+        ~MainWindow() override
+        {
+           #if JUCE_MAC
+            juce::MenuBarModel::setMacMainMenu (nullptr);
+           #else
+            setMenuBar (nullptr);
+           #endif
         }
 
         // Closing the window quits, which turns processing off and restores normal audio.

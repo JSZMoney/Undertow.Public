@@ -183,6 +183,13 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
 {
     setLookAndFeel (&look);
 
+    commands.registerAllCommandsForTarget (this);
+   #if ! JUCE_MAC
+    commands.registerAllCommandsForTarget (juce::JUCEApplication::getInstance()); // Quit
+   #endif
+    commands.setFirstCommandTarget (this);
+    setApplicationCommandManagerToWatch (&commands);
+
     channelWidth = juce::jlimit (112, 240, settings.getIntValue ("channelWidth", channelWidth));
     auxWidth = juce::jlimit (100, 220, settings.getIntValue ("auxWidth", auxWidth));
     monitorWidth = juce::jlimit (240, 440, settings.getIntValue ("monitorWidth", monitorWidth));
@@ -376,17 +383,331 @@ void MainComponent::showZoomMenu()
         if (safe == nullptr || r == 0)
             return;
         if (r == 1)
-        {
-            safe->channelWidth = 132;
-            safe->auxWidth = 120;
-            safe->monitorWidth = 270;
-            safe->layoutWidthsChanged();
-        }
+            safe->resetPanelSizes();
         else if (safe->onZoom)
         {
             safe->onZoom ((float) r / 100.0f);
         }
     });
+}
+
+void MainComponent::resetPanelSizes()
+{
+    channelWidth = 132;
+    auxWidth = 120;
+    monitorWidth = 270;
+    layoutWidthsChanged();
+}
+
+//==============================================================================
+// Menu bar
+namespace cmd
+{
+enum : juce::CommandID
+{
+    about = 0x2001, plugins,
+    newSession, saveSession, saveSessionAs, splitFiles,
+    power, addChannel, monitorMute, monitorDim, monitorMono, printFx, closePluginWindows,
+    zoomIn, zoomOut, zoomReset, resetPanels, stemsWindow,
+    minimise,
+    help, copyUpdateCommand, showSessions, showStems
+};
+}
+
+static const char* installCommand = "curl -fsSL https://raw.githubusercontent.com/JSZMoney/Undertow.Public/main/install-rack-mac.sh | bash";
+
+juce::StringArray MainComponent::getMenuBarNames()
+{
+    return { "File", "Mixer", "View", "Window", "Help" };
+}
+
+juce::PopupMenu MainComponent::appleMenuExtras()
+{
+    juce::PopupMenu m;
+    m.addCommandItem (&commands, cmd::about);
+    m.addSeparator();
+    m.addCommandItem (&commands, cmd::plugins);
+    return m;
+}
+
+juce::PopupMenu MainComponent::getMenuForIndex (int index, const juce::String&)
+{
+    juce::PopupMenu m;
+    juce::Component::SafePointer<MainComponent> safe (this);
+
+    if (index == 0) // File
+    {
+        auto files = sessionsFolder().findChildFiles (juce::File::findFiles, false, "*.rack");
+        std::sort (files.begin(), files.end(), [] (const juce::File& a, const juce::File& b) {
+            return a.getFileNameWithoutExtension().compareNatural (b.getFileNameWithoutExtension()) < 0;
+        });
+        juce::PopupMenu open, del;
+        for (auto& f : files)
+        {
+            const auto name = f.getFileNameWithoutExtension();
+            open.addItem (name, true, name == sessionName, [safe, f] { if (safe != nullptr) safe->loadSession (f); });
+            del.addItem (name, [f] { f.deleteFile(); });
+        }
+
+        m.addCommandItem (&commands, cmd::newSession);
+        m.addSubMenu ("Open Session", open, ! files.isEmpty());
+        m.addSeparator();
+        m.addCommandItem (&commands, cmd::saveSession);
+        m.addCommandItem (&commands, cmd::saveSessionAs);
+        m.addSubMenu ("Delete Session", del, ! files.isEmpty());
+        m.addSeparator();
+        m.addCommandItem (&commands, cmd::splitFiles);
+       #if ! JUCE_MAC
+        m.addSeparator();
+        m.addCommandItem (&commands, juce::StandardApplicationCommandIDs::quit);
+       #endif
+    }
+    else if (index == 1) // Mixer
+    {
+        m.addCommandItem (&commands, cmd::power);
+        m.addSeparator();
+        m.addCommandItem (&commands, cmd::addChannel);
+        m.addSeparator();
+        m.addCommandItem (&commands, cmd::monitorMute);
+        m.addCommandItem (&commands, cmd::monitorDim);
+        m.addCommandItem (&commands, cmd::monitorMono);
+        m.addCommandItem (&commands, cmd::printFx);
+        m.addSeparator();
+        m.addCommandItem (&commands, cmd::closePluginWindows);
+       #if ! JUCE_MAC
+        m.addCommandItem (&commands, cmd::plugins);
+       #endif
+    }
+    else if (index == 2) // View
+    {
+        m.addCommandItem (&commands, cmd::zoomIn);
+        m.addCommandItem (&commands, cmd::zoomOut);
+        m.addCommandItem (&commands, cmd::zoomReset);
+        juce::PopupMenu sizes;
+        const int current = juce::roundToInt ((getZoom ? getZoom() : 1.0f) * 100.0f);
+        for (int pct : { 75, 85, 100, 115, 125, 135, 150 })
+            sizes.addItem (juce::String (pct) + "%", true, pct == current,
+                           [safe, pct] { if (safe != nullptr && safe->onZoom) safe->onZoom ((float) pct / 100.0f); });
+        m.addSubMenu ("Zoom", sizes);
+        m.addSeparator();
+        m.addCommandItem (&commands, cmd::resetPanels);
+    }
+    else if (index == 3) // Window
+    {
+        m.addCommandItem (&commands, cmd::minimise);
+        m.addSeparator();
+        m.addCommandItem (&commands, cmd::stemsWindow);
+        m.addCommandItem (&commands, cmd::closePluginWindows);
+        if (! editorWindows.empty())
+        {
+            m.addSeparator();
+            for (auto& [key, w] : editorWindows)
+            {
+                juce::Component::SafePointer<juce::DocumentWindow> win (w.get());
+                m.addItem (w->getName(), [win] { if (win != nullptr) win->toFront (true); });
+            }
+        }
+    }
+    else if (index == 4) // Help
+    {
+        m.addCommandItem (&commands, cmd::help);
+        m.addCommandItem (&commands, cmd::copyUpdateCommand);
+        m.addSeparator();
+        m.addCommandItem (&commands, cmd::showSessions);
+        m.addCommandItem (&commands, cmd::showStems);
+       #if ! JUCE_MAC
+        m.addSeparator();
+        m.addCommandItem (&commands, cmd::about);
+       #endif
+    }
+    return m;
+}
+
+void MainComponent::getAllCommands (juce::Array<juce::CommandID>& c)
+{
+    c.addArray ({ cmd::about, cmd::plugins, cmd::newSession, cmd::saveSession, cmd::saveSessionAs, cmd::splitFiles,
+                  cmd::power, cmd::addChannel, cmd::monitorMute, cmd::monitorDim, cmd::monitorMono, cmd::printFx,
+                  cmd::closePluginWindows, cmd::zoomIn, cmd::zoomOut, cmd::zoomReset, cmd::resetPanels,
+                  cmd::stemsWindow, cmd::minimise, cmd::help, cmd::copyUpdateCommand, cmd::showSessions,
+                  cmd::showStems });
+}
+
+void MainComponent::getCommandInfo (juce::CommandID id, juce::ApplicationCommandInfo& info)
+{
+    using KP = juce::KeyPress;
+    const auto cmdKey = juce::ModifierKeys::commandModifier;
+    const auto shiftCmd = juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier;
+    const auto altCmd = juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier;
+    const float zoom = getZoom ? getZoom() : 1.0f;
+
+    switch (id)
+    {
+        case cmd::about: info.setInfo ("About Undertow Rack", {}, "App", 0); break;
+        case cmd::plugins:
+            info.setInfo ("Plug-ins...", "Find and manage AU/VST3 plug-ins", "App", 0);
+            info.addDefaultKeypress (',', cmdKey);
+            break;
+        case cmd::newSession:
+            info.setInfo ("New Session", {}, "File", 0);
+            info.addDefaultKeypress ('n', cmdKey);
+            break;
+        case cmd::saveSession:
+            info.setInfo (sessionName.isEmpty() ? juce::String ("Save Session") : "Save Session \"" + sessionName + "\"", {}, "File", 0);
+            info.addDefaultKeypress ('s', cmdKey);
+            break;
+        case cmd::saveSessionAs:
+            info.setInfo ("Save Session As...", {}, "File", 0);
+            info.addDefaultKeypress ('s', shiftCmd);
+            break;
+        case cmd::splitFiles:
+            info.setInfo ("Split Songs into Stems...", "Choose audio files to split", "File", 0);
+            info.addDefaultKeypress ('o', cmdKey);
+            break;
+        case cmd::power:
+            info.setInfo ("Power", "Turn processing on or off", "Mixer", 0);
+            info.setTicked (power);
+            info.addDefaultKeypress ('p', shiftCmd);
+            break;
+        case cmd::addChannel:
+            info.setInfo ("Add Channel...", {}, "Mixer", 0);
+            info.addDefaultKeypress ('t', cmdKey);
+            break;
+        case cmd::monitorMute:
+            info.setInfo ("Mute Monitor", {}, "Mixer", 0);
+            info.setTicked (mixer.monitorMute.load());
+            info.addDefaultKeypress ('m', shiftCmd);
+            break;
+        case cmd::monitorDim:
+            info.setInfo ("Dim Monitor (-20 dB)", {}, "Mixer", 0);
+            info.setTicked (mixer.dim.load());
+            info.addDefaultKeypress ('d', shiftCmd);
+            break;
+        case cmd::monitorMono:
+            info.setInfo ("Mono Monitor", {}, "Mixer", 0);
+            info.setTicked (mixer.mono.load());
+            break;
+        case cmd::printFx:
+            info.setInfo ("Print FX to Record Bus", {}, "Mixer", 0);
+            info.setTicked (mixer.printFx.load());
+            break;
+        case cmd::closePluginWindows:
+            info.setInfo ("Close All Plug-in Windows", {}, "Window", 0);
+            info.setActive (! editorWindows.empty());
+            info.addDefaultKeypress ('w', altCmd);
+            break;
+        case cmd::zoomIn:
+            info.setInfo ("Zoom In", {}, "View", 0);
+            info.setActive (zoom < 1.5f - 0.001f);
+            info.addDefaultKeypress ('=', cmdKey);
+            info.addDefaultKeypress ('+', cmdKey);
+            break;
+        case cmd::zoomOut:
+            info.setInfo ("Zoom Out", {}, "View", 0);
+            info.setActive (zoom > 0.75f + 0.001f);
+            info.addDefaultKeypress ('-', cmdKey);
+            break;
+        case cmd::zoomReset:
+            info.setInfo ("Actual Size", {}, "View", 0);
+            info.addDefaultKeypress ('0', cmdKey);
+            break;
+        case cmd::resetPanels: info.setInfo ("Reset Panel Sizes", {}, "View", 0); break;
+        case cmd::stemsWindow:
+            info.setInfo ("Stems", {}, "Window", 0);
+            info.setTicked (stemsWindow != nullptr);
+            break;
+        case cmd::minimise:
+            info.setInfo ("Minimize", {}, "Window", 0);
+            info.addDefaultKeypress ('m', cmdKey);
+            break;
+        case cmd::help: info.setInfo ("Undertow Rack Help", "Opens the guide on GitHub", "Help", 0); break;
+        case cmd::copyUpdateCommand:
+            info.setInfo ("Copy Update Command", "Copies the Terminal command that installs the latest version", "Help", 0);
+            break;
+        case cmd::showSessions: info.setInfo ("Show Sessions Folder", {}, "Help", 0); break;
+        case cmd::showStems: info.setInfo ("Show Stems Folder", {}, "Help", 0); break;
+        default: break;
+    }
+}
+
+bool MainComponent::perform (const InvocationInfo& info)
+{
+    juce::Component::SafePointer<MainComponent> safe (this);
+    const float zoom = getZoom ? getZoom() : 1.0f;
+    auto refreshMonitor = [this] { monitor.refreshControls(); markDirty(); commands.commandStatusChanged(); };
+
+    switch (info.commandID)
+    {
+        case cmd::about: showAbout(); break;
+        case cmd::plugins: showScanner(); break;
+        case cmd::newSession: newSession(); break;
+        case cmd::saveSession:
+            if (sessionName.isEmpty())
+                return perform (InvocationInfo (cmd::saveSessionAs));
+            saveSessionAs (sessionName);
+            break;
+        case cmd::saveSessionAs:
+            askForText ("Save session", "Session name:", sessionName,
+                        [safe] (const juce::String& name) { if (safe != nullptr) safe->saveSessionAs (name); });
+            break;
+        case cmd::splitFiles:
+            showStems();
+            if (auto* panel = dynamic_cast<StemsPanel*> (stemsWindow->getContentComponent()))
+                panel->chooseFiles();
+            break;
+        case cmd::power: setPower (! power); break;
+        case cmd::addChannel: showAddMenu(); break;
+        case cmd::monitorMute: mixer.monitorMute = ! mixer.monitorMute.load(); refreshMonitor(); break;
+        case cmd::monitorDim: mixer.dim = ! mixer.dim.load(); refreshMonitor(); break;
+        case cmd::monitorMono: mixer.mono = ! mixer.mono.load(); refreshMonitor(); break;
+        case cmd::printFx: mixer.printFx = ! mixer.printFx.load(); refreshMonitor(); updateRouting(); break;
+        case cmd::closePluginWindows: closeAllEditors(); break;
+        case cmd::zoomIn: if (onZoom) onZoom (zoom + 0.1f); break;
+        case cmd::zoomOut: if (onZoom) onZoom (zoom - 0.1f); break;
+        case cmd::zoomReset: if (onZoom) onZoom (1.0f); break;
+        case cmd::resetPanels: resetPanelSizes(); break;
+        case cmd::stemsWindow: showStems(); break;
+        case cmd::minimise:
+            if (auto* peer = getPeer())
+                peer->setMinimised (true);
+            break;
+        case cmd::help: juce::URL ("https://github.com/JSZMoney/Undertow.Public/blob/main/console/README.md").launchInDefaultBrowser(); break;
+        case cmd::copyUpdateCommand:
+            juce::SystemClipboard::copyTextToClipboard (installCommand);
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Update command copied",
+                "Paste it into Terminal and press Return to install the latest Undertow Rack. "
+                "Quit Rack first; your sessions and settings are kept.\n\n" + juce::String (installCommand), "OK", this);
+            break;
+        case cmd::showSessions: sessionsFolder().revealToUser(); break;
+        case cmd::showStems:
+        {
+            auto dir = StemsPanel::outputRoot();
+            dir.createDirectory();
+            dir.revealToUser();
+            break;
+        }
+        default: return false;
+    }
+    return true;
+}
+
+void MainComponent::showAbout()
+{
+    juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::NoIcon,
+        "Undertow Rack " + juce::JUCEApplication::getInstance()->getApplicationVersion(),
+        "A Console-style mixer for your Mac's audio: every app on its own channel strip, with AU/VST3 "
+        "inserts, sends, a record bus, and stem splitting.\n\n"
+        "Stem separation: HTDemucs v4 by Meta (MIT licence), run with ONNX Runtime (MIT) and pocketfft (BSD).\n"
+        "Built with JUCE.",
+        "OK", this);
+}
+
+juce::String MainComponent::menuStateKey() const
+{
+    juce::String k;
+    k << (int) power << (int) mixer.monitorMute.load() << (int) mixer.dim.load() << (int) mixer.mono.load()
+      << (int) mixer.printFx.load() << (int) editorWindows.size() << (int) (stemsWindow != nullptr) << sessionName
+      << "|" << (getZoom ? getZoom() : 1.0f);
+    return k;
 }
 
 void MainComponent::resized()
@@ -1291,6 +1612,13 @@ void MainComponent::changeListenerCallback (juce::ChangeBroadcaster*)
 
 void MainComponent::timerCallback()
 {
+    // Keep menu ticks and labels current (power, monitor switches, open windows, session name)
+    if (ticks % 8 == 0)
+        if (auto key = menuStateKey(); key != lastMenuState)
+        {
+            lastMenuState = key;
+            commands.commandStatusChanged();
+        }
     for (auto& s : strips)
         s->tickMeters();
     for (auto& a : auxStrips)

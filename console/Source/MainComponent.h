@@ -7,6 +7,8 @@
 
 class MainComponent final : public juce::Component,
                             public ui::SlotHost,
+                            public juce::ApplicationCommandTarget,
+                            public juce::MenuBarModel,
                             private juce::Timer,
                             private juce::ChangeListener
 {
@@ -24,6 +26,17 @@ public:
     std::function<float()> getZoom;
     std::function<void (float)> onZoom;
     void zoomChanged();
+
+    // Menu bar (macOS: the system menu bar; elsewhere: a bar in the window)
+    juce::ApplicationCommandManager commands;
+    juce::PopupMenu appleMenuExtras();
+    juce::StringArray getMenuBarNames() override;
+    juce::PopupMenu getMenuForIndex (int index, const juce::String& name) override;
+    void menuItemSelected (int, int) override {}
+    juce::ApplicationCommandTarget* getNextCommandTarget() override { return nullptr; }
+    void getAllCommands (juce::Array<juce::CommandID>&) override;
+    void getCommandInfo (juce::CommandID, juce::ApplicationCommandInfo&) override;
+    bool perform (const InvocationInfo&) override;
 
     // A thin draggable bar between panels (strips, aux section, monitor section)
     class Divider final : public juce::Component, public juce::SettableTooltipClient
@@ -97,6 +110,10 @@ private:
     // Top bar
     juce::TextButton powerButton { "POWER" }, sessionButton, scanButton { "Plug-ins..." }, stemsButton { "STEMS" }, zoomButton;
     void showZoomMenu();
+    void resetPanelSizes();
+    void showAbout();
+    juce::String menuStateKey() const; // changes whenever a ticked/enabled menu item would
+    juce::String lastMenuState;
 
     // Panel widths (dragged with the dividers, saved in the settings)
     int channelWidth = 132, auxWidth = 120, monitorWidth = 270, dragStart = 0;
