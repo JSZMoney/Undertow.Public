@@ -1,0 +1,98 @@
+# Prepares the stem-separation model for Undertow Rack and checks Rack's C++ separation
+# against the official PyTorch demucs.
+#   1. converts Meta's HTDemucs (MIT) to ONNX with demucs.onnx's script (MIT, pinned commit)
+#   2. separates a test mix with the official demucs package (reference)
+#   3. separates the same mix with console/Source/stems (the code Rack runs) and compares
+#   4. publishes the model as the "rack-models" release, which Rack downloads on first use:
+#      https://github.com/<repo>/releases/download/rack-models/htdemucs.onnx
+name: Rack stem model
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "console/Source/stems/**"
+      - "console/tools/**"
+      - ".github/workflows/rack-models.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  DEMUCS_ONNX_COMMIT: 27054ccfea0b7f30faed64074710518ed565a0ed
+  ORT_VERSION: 1.20.1
+  TORCH_INDEX: https://download.pytorch.org/whl/cpu
+
+jobs:
+  model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Get demucs.onnx (pinned)
+        run: |
+          git clone https://github.com/sevagh/demucs.onnx ext/demucs.onnx
+          git -C ext/demucs.onnx checkout "$DEMUCS_ONNX_COMMIT"
+
+      - name: Cache downloaded weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/torch
+          key: demucs-weights-htdemucs-v1
+
+      - name: Convert HTDemucs to ONNX
+        run: |
+          python -m venv conv
+          . conv/bin/activate
+          pip install -q torch==2.5.1 torchaudio==2.5.1 --index-url "$TORCH_INDEX"
+          pip install -q "numpy<2.3" onnx onnxruntime dora-search diffq einops julius lameenc openunmix pyyaml tqdm omegaconf
+          pip install -q --no-deps -e ext/demucs.onnx/demucs-for-onnx
+          python ext/demucs.onnx/scripts/convert-pth-to-onnx.py models
+          ls -la models
+          test -s models/htdemucs.onnx
+          (cd models && sha256sum htdemucs.onnx > htdemucs.onnx.sha256 && cat htdemucs.onnx.sha256)
+
+      - name: Reference stems with the official demucs
+        run: |
+          python -m venv ref
+          . ref/bin/activate
+          pip install -q torch==2.5.1 torchaudio==2.5.1 --index-url "$TORCH_INDEX"
+          pip install -q "numpy<2.3" soundfile dora-search diffq einops julius lameenc openunmix pyyaml tqdm omegaconf
+          pip install -q --no-deps demucs==4.0.1
+          python console/tools/ci/make_test_audio.py test.wav
+          python console/tools/ci/reference.py test.wav ref-out
+
+      - name: Build Rack's separator (command-line)
+        run: |
+          curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" | tar xz
+          ORT="$PWD/onnxruntime-linux-x64-${ORT_VERSION}"
+          set -o pipefail
+          g++ -O2 -std=c++17 -I"$ORT/include" console/Source/stems/StemSeparator.cpp console/tools/stemsplit.cpp \
+              -L"$ORT/lib" -lonnxruntime -Wl,-rpath,"$ORT/lib" -lpthread -o stemsplit 2>&1 | tee build.log \
+            || { grep -E "error" build.log | head -20 | sed 's/^/::error::/'; exit 1; }
+
+      - name: Separate with Rack's code and compare
+        run: |
+          mkdir -p ours
+          ./stemsplit models/htdemucs.onnx test.wav ours 2>&1 | tee split.log
+          grep "real time" split.log | sed 's/^/::notice::C++ speed on the GitHub runner: /'
+          . ref/bin/activate
+          python console/tools/ci/compare.py ref-out ours 40
+
+      - name: Publish the model
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release view rack-models --repo "$REPO" >/dev/null 2>&1 || \
+            gh release create rack-models --repo "$REPO" --target "$GITHUB_SHA" --latest=false \
+              --title "Undertow Rack - stem separation model" \
+              --notes "HTDemucs v4 (Meta, MIT) converted to ONNX for Undertow Rack's stem separation. Rack downloads this automatically the first time you split stems."
+          gh release upload rack-models models/htdemucs.onnx models/htdemucs.onnx.sha256 --repo "$REPO" --clobber

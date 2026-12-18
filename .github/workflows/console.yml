@@ -11,6 +11,7 @@ on:
     branches: [main]
     paths:
       - "console/**"
+      - "!console/tools/**" # CI helpers for the stem model (rack-models.yml)
       - ".github/workflows/console.yml"
       - "install-rack-mac.sh"
   workflow_dispatch:
