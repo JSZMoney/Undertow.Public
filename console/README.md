@@ -82,6 +82,19 @@ limiter or room correction on everything you hear), and **Plays on**: your speak
 on: channels with their inserts, plus aux returns that have REC on. Off: channels dry. "On it" lists
 what's being recorded.
 
+**Cassette deck** (under the aux returns): records the **record bus** and plays it back, no other app
+needed. It hears exactly what "Sends to" would get, after the record inserts and safety limiter, so
+PRINT FX and each channel's REC decide what's on the tape. "Sends to" can stay on None.
+- **Record** (Cmd R) starts a new 24-bit WAV at the mixer's sample rate in **Music > Undertow Rack
+  Recordings**. Click it again, or Stop, to save. Every take is a new file; nothing is overwritten.
+  Turning Power off or quitting also saves the take. If the sample rate changes mid-take, recording
+  carries on in a second file.
+- **Play** (Opt-Cmd P) plays the last take, or any audio file you drop on the deck or load with the
+  eject button. **PLAYS TO** picks the monitor (**MON**), the record bus (**REC**) or both; the bar next
+  to it is the playback level. Soloing channels doesn't mute the tape.
+- Back/forward jump 5 seconds (hold to keep going), or drag the position bar. Click the cassette for
+  its menu (show the file, open the folder, eject). **View > Cassette Deck** hides the deck.
+
 **STEMS** (top): split songs into **Vocals, Drums, Bass and Instruments**, plus an **Instrumental**
 (everything but the vocals). Drop files onto the window or choose them (WAV, AIFF, MP3, M4A, FLAC...);
 several can be queued. The stems are saved as 24-bit WAVs at the song's own sample rate in
@@ -145,6 +158,6 @@ On Linux the app builds with a stand-in engine that feeds test tones, for checki
 Source layout: `SystemAudio_mac.mm` (taps, inputs and outputs joined in one private aggregate device),
 `SystemAudio_stub.cpp` (non-Mac stand-in), `Mixer.*` (channels, aux, monitor, record bus, sessions),
 `PluginChain.*` (insert slots), `PluginScanner.*` (out-of-process scan), `Strips.*` (Console-style
-widgets), `StemsPanel.*` (file stem splitting), `LiveStems.*` (live stem splitting), `stems/` (HTDemucs separation via ONNX Runtime; checked
+widgets), `StemsPanel.*` (file stem splitting), `LiveStems.*` (live stem splitting), `TapeDeck.*` / `TapePanel.*` (cassette deck), `stems/` (HTDemucs separation via ONNX Runtime; checked
 against the official PyTorch demucs by `.github/workflows/rack-models.yml`), `MainComponent.*` /
 `Main.cpp` (window).

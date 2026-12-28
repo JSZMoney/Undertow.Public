@@ -405,6 +405,7 @@ void Mixer::prepare (double newSampleRate, int maxBlockSize)
 {
     sampleRate = newSampleRate;
     blockSize = juce::jlimit (16, sysaudio::maxBlock, maxBlockSize);
+    tape.prepare (sampleRate, blockSize);
 
     const juce::SpinLock::ScopedLockType sl (structureLock);
     for (auto& c : channels)
@@ -594,6 +595,8 @@ void Mixer::render (const sysaudio::Block& block) noexcept
         a.meter.push (a.l.data(), a.r.data(), n);
     }
 
+    tape.playInto (mainL.data(), mainR.data(), recL.data(), recR.data(), n);
+
     // Monitor (inserts first, then volume)
     monitorChain->process (mainL.data(), mainR.data(), n);
     float monitor = monitorMute.load (std::memory_order_relaxed) ? 0.0f : dbToGain (monitorDb.load (std::memory_order_relaxed));
@@ -617,6 +620,7 @@ void Mixer::render (const sysaudio::Block& block) noexcept
     recordChain->process (recL.data(), recR.data(), n);
     recordMeter.push (recL.data(), recR.data(), n);
     recordLimiter.process (recL.data(), recR.data(), n);
+    tape.capture (recL.data(), recR.data(), n);
     if (block.recordL != nullptr && block.recordR != nullptr)
     {
         std::copy (recL.begin(), recL.begin() + n, block.recordL);
@@ -634,6 +638,9 @@ std::unique_ptr<juce::XmlElement> Mixer::saveState() const
     xml->setAttribute ("dim", dim.load());
     xml->setAttribute ("mono", mono.load());
     xml->setAttribute ("printFx", printFx.load());
+    xml->setAttribute ("tapeMon", tape.toMonitor.load());
+    xml->setAttribute ("tapeRec", tape.toRecord.load());
+    xml->setAttribute ("tapeDb", (double) tape.levelDb.load());
     xml->setAttribute ("output", juce::String (outputUid));
     xml->setAttribute ("record", juce::String (recordUid));
     xml->setAttribute ("input", juce::String (inputUid));
@@ -694,6 +701,9 @@ void Mixer::restoreState (const juce::XmlElement& xml)
     dim = xml.getBoolAttribute ("dim", false);
     mono = xml.getBoolAttribute ("mono", false);
     printFx = xml.getBoolAttribute ("printFx", true);
+    tape.toMonitor = xml.getBoolAttribute ("tapeMon", true);
+    tape.toRecord = xml.getBoolAttribute ("tapeRec", false);
+    tape.levelDb = (float) xml.getDoubleAttribute ("tapeDb", 0.0);
     outputUid = xml.getStringAttribute ("output").toStdString();
     recordUid = xml.getStringAttribute ("record").toStdString();
     inputUid = xml.getStringAttribute ("input").toStdString();

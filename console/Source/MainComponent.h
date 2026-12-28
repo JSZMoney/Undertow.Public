@@ -4,6 +4,7 @@
 #include "Mixer.h"
 #include "Strips.h"
 #include "SystemAudio.h"
+#include "TapePanel.h"
 
 class MainComponent final : public juce::Component,
                             public ui::SlotHost,
@@ -129,6 +130,9 @@ private:
     juce::TextButton addButton { "+" };
     std::array<std::unique_ptr<ui::AuxStrip>, Mixer::numAux> auxStrips;
     ui::MonitorPanel monitor { mixer, *this };
+    ui::TapePanel tapePanel { mixer.tape };
+    bool showTape = true;
+    void setTapeVisible (bool);
 
     // Device lists shown in the monitor panel's menus
     std::vector<sysaudio::Device> shownOutputs, shownInputs;

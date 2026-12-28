@@ -294,6 +294,21 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
     };
     addAndMakeVisible (monitor);
 
+    showTape = settings.getBoolValue ("showTape", true);
+    tapePanel.isEngineRunning = [this] { return engine != nullptr && engine->isRunning(); };
+    tapePanel.onChanged = [this] { markDirty(); };
+    tapePanel.onTapeChanged = [this] {
+        settings.setValue ("tapeFile", mixer.tape.getFile().getFullPathName());
+        markDirty();
+    };
+    addChildComponent (tapePanel);
+    tapePanel.setVisible (showTape);
+    if (const auto last = settings.getValue ("tapeFile"); juce::File::isAbsolutePath (last) && juce::File (last).existsAsFile())
+    {
+        juce::String ignored;
+        mixer.tape.load (juce::File (last), ignored);
+    }
+
     // Restore the last session (or carry over the old single-rack settings)
     mixer.onStructureChanged = [this] {
         rebuildStrips();
@@ -311,6 +326,7 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
         createDefaultSession();
 
     monitor.refreshControls();
+    tapePanel.refreshControls();
     for (auto& a : auxStrips)
         a->refreshControls();
     updateSessionButton();
@@ -329,6 +345,8 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
 MainComponent::~MainComponent()
 {
     stopTimer();
+    if (mixer.tape.isRecording())
+        tapePanel.toggleRecord();
     saveSettings();
 
     engine.reset(); // stops the taps: normal audio comes back
@@ -416,7 +434,8 @@ enum : juce::CommandID
     power, addChannel, monitorMute, monitorDim, monitorMono, printFx, closePluginWindows,
     zoomIn, zoomOut, zoomReset, resetPanels, stemsWindow,
     minimise,
-    help, copyUpdateCommand, showSessions, showStems, clearSolos
+    help, copyUpdateCommand, showSessions, showStems, clearSolos,
+    tapeRecord, tapePlay, tapeShow, showRecordings
 };
 }
 
@@ -480,6 +499,9 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const juce::String&)
         m.addCommandItem (&commands, cmd::printFx);
         m.addCommandItem (&commands, cmd::clearSolos);
         m.addSeparator();
+        m.addCommandItem (&commands, cmd::tapeRecord);
+        m.addCommandItem (&commands, cmd::tapePlay);
+        m.addSeparator();
         m.addCommandItem (&commands, cmd::closePluginWindows);
        #if ! JUCE_MAC
         m.addCommandItem (&commands, cmd::plugins);
@@ -497,6 +519,7 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const juce::String&)
                            [safe, pct] { if (safe != nullptr && safe->onZoom) safe->onZoom ((float) pct / 100.0f); });
         m.addSubMenu ("Zoom", sizes);
         m.addSeparator();
+        m.addCommandItem (&commands, cmd::tapeShow);
         m.addCommandItem (&commands, cmd::resetPanels);
     }
     else if (index == 3) // Window
@@ -522,6 +545,7 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const juce::String&)
         m.addSeparator();
         m.addCommandItem (&commands, cmd::showSessions);
         m.addCommandItem (&commands, cmd::showStems);
+        m.addCommandItem (&commands, cmd::showRecordings);
        #if ! JUCE_MAC
         m.addSeparator();
         m.addCommandItem (&commands, cmd::about);
@@ -536,7 +560,8 @@ void MainComponent::getAllCommands (juce::Array<juce::CommandID>& c)
                   cmd::power, cmd::addChannel, cmd::monitorMute, cmd::monitorDim, cmd::monitorMono, cmd::printFx,
                   cmd::closePluginWindows, cmd::zoomIn, cmd::zoomOut, cmd::zoomReset, cmd::resetPanels,
                   cmd::stemsWindow, cmd::minimise, cmd::help, cmd::copyUpdateCommand, cmd::showSessions,
-                  cmd::showStems, cmd::clearSolos });
+                  cmd::showStems, cmd::clearSolos, cmd::tapeRecord, cmd::tapePlay,
+                  cmd::tapeShow, cmd::showRecordings });
 }
 
 void MainComponent::getCommandInfo (juce::CommandID id, juce::ApplicationCommandInfo& info)
@@ -637,6 +662,20 @@ void MainComponent::getCommandInfo (juce::CommandID id, juce::ApplicationCommand
             info.addDefaultKeypress ('k', altCmd);
             break;
         case cmd::showStems: info.setInfo ("Show Stems Folder", {}, "Help", 0); break;
+        case cmd::showRecordings: info.setInfo ("Show Recordings Folder", {}, "Help", 0); break;
+        case cmd::tapeRecord:
+            info.setInfo (mixer.tape.isRecording() ? "Stop Cassette Recording" : "Record to Cassette", {}, "Mixer", 0);
+            info.addDefaultKeypress ('r', cmdKey);
+            break;
+        case cmd::tapePlay:
+            info.setInfo (mixer.tape.isPlaying() ? "Pause Cassette" : "Play Cassette", {}, "Mixer", 0);
+            info.setActive (mixer.tape.hasTape());
+            info.addDefaultKeypress ('p', altCmd);
+            break;
+        case cmd::tapeShow:
+            info.setInfo ("Cassette Deck", "Show or hide the cassette deck", "View", 0);
+            info.setTicked (showTape);
+            break;
         default: break;
     }
 }
@@ -690,6 +729,16 @@ bool MainComponent::perform (const InvocationInfo& info)
                 "Quit Rack first; your sessions and settings are kept.\n\n" + juce::String (installCommand), "OK", this);
             break;
         case cmd::showSessions: sessionsFolder().revealToUser(); break;
+        case cmd::showRecordings:
+            TapeDeck::outputRoot().createDirectory();
+            TapeDeck::outputRoot().revealToUser();
+            break;
+        case cmd::tapeRecord:
+            setTapeVisible (true);
+            tapePanel.toggleRecord();
+            break;
+        case cmd::tapePlay: tapePanel.togglePlay(); break;
+        case cmd::tapeShow: setTapeVisible (! showTape); break;
         case cmd::clearSolos:
             mixer.clearSolos();
             if (monitor.onSolosCleared)
@@ -708,6 +757,14 @@ bool MainComponent::perform (const InvocationInfo& info)
     return true;
 }
 
+void MainComponent::setTapeVisible (bool on)
+{
+    showTape = on;
+    settings.setValue ("showTape", on);
+    tapePanel.setVisible (on);
+    resized();
+}
+
 void MainComponent::showAbout()
 {
     juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::NoIcon,
@@ -723,7 +780,8 @@ juce::String MainComponent::menuStateKey() const
 {
     juce::String k;
     k << (int) power << (int) mixer.monitorMute.load() << (int) mixer.dim.load() << (int) mixer.mono.load()
-      << (int) mixer.printFx.load() << (int) mixer.anySoloed() << (int) editorWindows.size() << (int) (stemsWindow != nullptr) << sessionName
+      << (int) mixer.printFx.load() << (int) mixer.anySoloed() << (int) editorWindows.size() << (int) (stemsWindow != nullptr)
+      << (int) mixer.tape.isRecording() << (int) mixer.tape.isPlaying() << (int) mixer.tape.hasTape() << (int) showTape << sessionName
       << "|" << (getZoom ? getZoom() : 1.0f);
     return k;
 }
@@ -752,8 +810,14 @@ void MainComponent::resized()
     const int monW = juce::jmax (200, monitorWidth - squeeze);
     monitor.setBounds (r.removeFromRight (monW));
     monitorDivider.setBounds (r.removeFromRight (8));
+    auto auxArea = r.removeFromRight (Mixer::numAux * auxWidth).withTrimmedBottom (10);
+    if (showTape)
+    {
+        tapePanel.setBounds (auxArea.removeFromBottom (ui::TapePanel::height));
+        auxArea.removeFromBottom (8);
+    }
     for (int k = Mixer::numAux - 1; k >= 0; --k)
-        auxStrips[(size_t) k]->setBounds (r.removeFromRight (auxWidth).withTrimmedBottom (10));
+        auxStrips[(size_t) k]->setBounds (auxArea.removeFromRight (auxWidth));
     auxDivider.setBounds (r.removeFromRight (10));
     channelView.setBounds (r);
 
@@ -777,6 +841,10 @@ void MainComponent::resized()
 void MainComponent::setPower (bool on)
 {
     power = on;
+    if (! on && mixer.tape.isRecording())
+        tapePanel.toggleRecord();
+    if (! on)
+        mixer.tape.pause();
     powerButton.setToggleState (on, juce::dontSendNotification);
     applyEngineConfig();
     markDirty();
@@ -849,7 +917,7 @@ void MainComponent::refreshEngineInfo()
 
     juce::String rec;
     if (mixer.recordUid.empty())
-        rec = "Choose a loopback device (e.g. Serato Virtual Audio), then pick it as the input in Audition, OBS...";
+        rec = "Record it on the cassette deck, or choose a loopback device (e.g. Serato Virtual Audio) to send it to Audition, OBS...";
     else if (engine->isRecording())
         rec = "Live: pick this device as the input in your recording app.";
     else
@@ -1533,6 +1601,7 @@ void MainComponent::loadSession (const juce::File& file)
     sessionName = file.getFileNameWithoutExtension();
     updateSessionButton();
     monitor.refreshControls();
+    tapePanel.refreshControls();
     for (auto& a : auxStrips)
         a->refreshControls();
     markDirty();
@@ -1550,6 +1619,7 @@ void MainComponent::newSession()
     sessionName.clear();
     updateSessionButton();
     monitor.refreshControls();
+    tapePanel.refreshControls();
     for (auto& a : auxStrips)
         a->refreshControls();
 }
@@ -1642,6 +1712,7 @@ void MainComponent::timerCallback()
     for (auto& a : auxStrips)
         a->tickMeters();
     monitor.tickMeters();
+    tapePanel.tick();
 
     // Apps start and stop all the time; keep states and device lists fresh.
     if (++ticks % 30 == 0)
