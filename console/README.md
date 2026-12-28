@@ -85,8 +85,8 @@ what's being recorded.
 **Cassette deck** (under the aux returns): records the **record bus** and plays it back, no other app
 needed. It hears exactly what "Sends to" would get, after the record inserts and safety limiter, so
 PRINT FX and each channel's REC decide what's on the tape. "Sends to" can stay on None.
-- **Record** (Cmd R) starts a new 24-bit WAV at the mixer's sample rate in **Music > Undertow Rack
-  Recordings**. Click it again, or Stop, to save. Every take is a new file; nothing is overwritten.
+- **Record** (Cmd R) starts a new 24-bit WAV at the mixer's sample rate in **Documents > Undertow Rack
+  Recordings** (macOS asks once to allow the Documents folder). Click it again, or Stop, to save. Every take is a new file; nothing is overwritten.
   Turning Power off or quitting also saves the take. If the sample rate changes mid-take, recording
   carries on in a second file.
 - **Play** (Opt-Cmd P) plays the last take, or any audio file you drop on the deck or load with the

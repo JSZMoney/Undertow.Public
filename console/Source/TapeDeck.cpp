@@ -28,7 +28,7 @@ TapeDeck::~TapeDeck()
 
 juce::File TapeDeck::outputRoot()
 {
-    return juce::File::getSpecialLocation (juce::File::userMusicDirectory).getChildFile ("Undertow Rack Recordings");
+    return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("Undertow Rack Recordings");
 }
 
 void TapeDeck::prepare (double newRate, int newBlock)
