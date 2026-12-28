@@ -32,6 +32,7 @@ public:
     juce::File getFile() const { return file; }
     double getPosition() const;
     double getLength() const;
+    double getSilentTime() const { return isRecording() ? (double) (recorded.load() - lastSound.load()) / recordRate : 0.0; }
     bool lostAudio() const { return overruns.load() > 0; }
     juce::String wildcard() const { return formats.getWildcardForAllFormats(); }
 
@@ -65,7 +66,7 @@ private:
     int blockSize = 512;
 
     std::atomic<bool> recording { false }, playing { false };
-    std::atomic<juce::int64> recorded { 0 };
+    std::atomic<juce::int64> recorded { 0 }, lastSound { 0 };
     std::atomic<int> overruns { 0 };
 
     float gainMon = 0.0f, gainRec = 0.0f;

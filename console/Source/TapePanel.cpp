@@ -338,11 +338,14 @@ void TapePanel::updateButtons()
         playButton.repaint();
     }
 
+    const bool silent = rec && deck.getSilentTime() > 2.0;
     juce::String text;
     if (messageTicks > 0)
         text = message;
     else if (rec && deck.lostAudio())
         text = "Recording, but the disk can't keep up";
+    else if (silent)
+        text = "Silent: turn on a REC button";
     else if (rec)
         text = "Recording: " + deck.getFile().getFileNameWithoutExtension();
     else if (tape)
@@ -350,7 +353,7 @@ void TapePanel::updateButtons()
     else
         text = "No tape";
     title.setText (text, juce::dontSendNotification);
-    title.setColour (juce::Label::textColourId, messageTicks > 0 ? colours::solo : (rec ? colours::rec : (tape ? colours::text : colours::dim)));
+    title.setColour (juce::Label::textColourId, messageTicks > 0 || silent ? colours::solo : (rec ? colours::rec : (tape ? colours::text : colours::dim)));
 
     const double pos = deck.getPosition(), len = deck.getLength();
     time.setText (rec || ! tape ? clockText (pos) : clockText (pos) + " / " + clockText (len), juce::dontSendNotification);

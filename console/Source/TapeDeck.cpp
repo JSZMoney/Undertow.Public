@@ -101,6 +101,7 @@ bool TapeDeck::startRecording (juce::String& error)
     auto fresh = std::make_unique<juce::AudioFormatWriter::ThreadedWriter> (raw, disk, juce::roundToInt (sampleRate * 6.0));
     fresh->setFlushInterval (juce::roundToInt (sampleRate * 2.0));
     recorded = 0;
+    lastSound = 0;
     overruns = 0;
     recordRate = sampleRate;
     file = target;
@@ -274,7 +275,15 @@ void TapeDeck::capture (const float* l, const float* r, int n) noexcept
         return;
     const float* data[] { l, r };
     if (writer->write (data, n))
+    {
         recorded.fetch_add (n, std::memory_order_relaxed);
+        for (int i = 0; i < n; ++i)
+            if (std::abs (l[i]) > 1.0e-4f || std::abs (r[i]) > 1.0e-4f)
+            {
+                lastSound.store (recorded.load (std::memory_order_relaxed), std::memory_order_relaxed);
+                break;
+            }
+    }
     else
         overruns.fetch_add (1, std::memory_order_relaxed);
 }
