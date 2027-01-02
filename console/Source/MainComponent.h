@@ -109,7 +109,12 @@ private:
     juce::String sessionName;
 
     // Top bar
-    juce::TextButton powerButton { "POWER" }, sessionButton, scanButton { "Plug-ins..." }, stemsButton { "STEMS" }, zoomButton;
+    juce::TextButton powerButton { "POWER" }, sessionButton, scanButton { "Plug-ins..." }, stemsButton { "STEMS" }, tvButton { "TV" }, zoomButton;
+    void showTvMenu();
+    void openTvMenu();
+    void updateTv();
+    TvStream::State shownTvState = TvStream::State::idle;
+    bool tvMenuWaiting = false;
     void showZoomMenu();
     void resetPanelSizes();
     void showAbout();

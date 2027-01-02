@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.22)
 # Mac: universal binary, and 14.2 is the first macOS with Core Audio process taps.
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "")
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.2" CACHE STRING "")
-project(UndertowRack VERSION 2.7.1 LANGUAGES C CXX)
+project(UndertowRack VERSION 2.8.0 LANGUAGES C CXX)
 
 if(APPLE)
     enable_language(OBJCXX)
@@ -43,6 +43,8 @@ juce_add_gui_app(UndertowRack
     <string>Undertow Rack puts your microphone and audio inputs on mixer channels.</string>
     <key>NSDocumentsFolderUsageDescription</key>
     <string>Undertow Rack saves cassette recordings in your Documents folder.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Undertow Rack finds TVs on your network and streams the mix to them.</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.2</string>
   </dict>
@@ -60,6 +62,7 @@ target_sources(UndertowRack PRIVATE
     Source/Strips.cpp
     Source/TapeDeck.cpp
     Source/TapePanel.cpp
+    Source/TvStream.cpp
     Source/stems/StemSeparator.cpp)
 
 # ONNX Runtime (MIT) runs the stem-separation model. The prebuilt library is downloaded at

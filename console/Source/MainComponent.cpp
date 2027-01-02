@@ -245,6 +245,12 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
     stemsButton.onClick = [this] { showStems ({}); };
     stemsButton.setTooltip ("Split songs into vocals, drums, bass and instruments");
     addAndMakeVisible (stemsButton);
+    tvButton.onClick = [this] { showTvMenu(); };
+    tvButton.setColour (juce::TextButton::buttonOnColourId, colours::accent);
+    tvButton.setColour (juce::TextButton::textColourOnId, colours::background);
+    addAndMakeVisible (tvButton);
+    mixer.tv.muteLocal = settings.getBoolValue ("tvMuteLocal", true);
+    updateTv();
 
     // Channels
     channelView.setViewedComponent (&channelArea, false);
@@ -435,7 +441,7 @@ enum : juce::CommandID
     zoomIn, zoomOut, zoomReset, resetPanels, stemsWindow,
     minimise,
     help, copyUpdateCommand, showSessions, showStems, clearSolos,
-    tapeRecord, tapePlay, tapeShow, showRecordings
+    tapeRecord, tapePlay, tapeShow, showRecordings, tvStream
 };
 }
 
@@ -502,6 +508,8 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const juce::String&)
         m.addCommandItem (&commands, cmd::tapeRecord);
         m.addCommandItem (&commands, cmd::tapePlay);
         m.addSeparator();
+        m.addCommandItem (&commands, cmd::tvStream);
+        m.addSeparator();
         m.addCommandItem (&commands, cmd::closePluginWindows);
        #if ! JUCE_MAC
         m.addCommandItem (&commands, cmd::plugins);
@@ -561,7 +569,7 @@ void MainComponent::getAllCommands (juce::Array<juce::CommandID>& c)
                   cmd::closePluginWindows, cmd::zoomIn, cmd::zoomOut, cmd::zoomReset, cmd::resetPanels,
                   cmd::stemsWindow, cmd::minimise, cmd::help, cmd::copyUpdateCommand, cmd::showSessions,
                   cmd::showStems, cmd::clearSolos, cmd::tapeRecord, cmd::tapePlay,
-                  cmd::tapeShow, cmd::showRecordings });
+                  cmd::tapeShow, cmd::showRecordings, cmd::tvStream });
 }
 
 void MainComponent::getCommandInfo (juce::CommandID id, juce::ApplicationCommandInfo& info)
@@ -672,6 +680,9 @@ void MainComponent::getCommandInfo (juce::CommandID id, juce::ApplicationCommand
             info.setActive (mixer.tape.hasTape());
             info.addDefaultKeypress ('p', altCmd);
             break;
+        case cmd::tvStream:
+            info.setInfo (mixer.tv.isActive() ? "Stop Streaming to TV" : "Stream to TV...", {}, "Mixer", 0);
+            break;
         case cmd::tapeShow:
             info.setInfo ("Cassette Deck", "Show or hide the cassette deck", "View", 0);
             info.setTicked (showTape);
@@ -739,6 +750,12 @@ bool MainComponent::perform (const InvocationInfo& info)
             break;
         case cmd::tapePlay: tapePanel.togglePlay(); break;
         case cmd::tapeShow: setTapeVisible (! showTape); break;
+        case cmd::tvStream:
+            if (mixer.tv.isActive())
+                mixer.tv.stop();
+            else
+                showTvMenu();
+            break;
         case cmd::clearSolos:
             mixer.clearSolos();
             if (monitor.onSolosCleared)
@@ -765,6 +782,97 @@ void MainComponent::setTapeVisible (bool on)
     resized();
 }
 
+void MainComponent::showTvMenu()
+{
+    if (mixer.tv.isActive() || settings.getValue ("tvLocation").isNotEmpty() || ! mixer.tv.getDevices().empty())
+    {
+        openTvMenu();
+        return;
+    }
+    tvMenuWaiting = true;
+    mixer.tv.search();
+}
+
+void MainComponent::openTvMenu()
+{
+    juce::Component::SafePointer<MainComponent> safe (this);
+    juce::PopupMenu menu;
+    auto& tv = mixer.tv;
+
+    if (tv.isActive())
+    {
+        menu.addItem ("Stop streaming to " + tv.getName(), [safe] { if (safe != nullptr) safe->mixer.tv.stop(); });
+    }
+    else
+    {
+        auto devices = tv.getDevices();
+        const auto lastLocation = settings.getValue ("tvLocation"), lastName = settings.getValue ("tvName");
+        if (lastLocation.isNotEmpty()
+            && std::none_of (devices.begin(), devices.end(),
+                             [&] (auto& d) { return d.location == lastLocation || d.name == lastName; }))
+            devices.insert (devices.begin(), { lastName, lastLocation, {}, {}, 0 });
+
+        if (! power && ! devices.empty())
+            menu.addSectionHeader ("Turn POWER on to stream");
+        for (auto& d : devices)
+            menu.addItem ("Stream to " + d.name, power, false, [safe, d] {
+                if (safe == nullptr)
+                    return;
+                safe->settings.setValue ("tvLocation", d.location);
+                safe->settings.setValue ("tvName", d.name);
+                safe->mixer.tv.start (d.location, d.name);
+            });
+        if (devices.empty())
+            menu.addItem ("No TVs found. Check that Renderer is on and it's on this network", false, false, nullptr);
+        menu.addItem (devices.empty() ? "Look again" : "Look for TVs", ! tv.isSearching(), false, [safe] {
+            if (safe == nullptr)
+                return;
+            safe->tvMenuWaiting = true;
+            safe->mixer.tv.search();
+        });
+    }
+    menu.addSeparator();
+    menu.addItem ("Mute this Mac while streaming", true, tv.muteLocal.load(), [safe] {
+        if (safe == nullptr)
+            return;
+        const bool on = ! safe->mixer.tv.muteLocal.load();
+        safe->mixer.tv.muteLocal = on;
+        safe->settings.setValue ("tvMuteLocal", on);
+    });
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (tvButton));
+}
+
+void MainComponent::updateTv()
+{
+    auto& tv = mixer.tv;
+    if (tvMenuWaiting && ! tv.isSearching())
+    {
+        tvMenuWaiting = false;
+        openTvMenu();
+    }
+
+    const auto state = tv.getState();
+    const bool live = state == TvStream::State::live;
+    tvButton.setToggleState (live, juce::dontSendNotification);
+    tvButton.setButtonText (live ? "TV LIVE" : (tv.isActive() || tvMenuWaiting ? "TV ..." : "TV"));
+    tvButton.setTooltip (live ? "Streaming the monitor mix to " + tv.getName() + ". The TV plays it a couple of seconds late."
+                              : (tv.isActive() ? "Connecting to " + tv.getName()
+                                               : (tvMenuWaiting ? juce::String ("Looking for TVs")
+                                                                : juce::String ("Stream the monitor mix to a TV on your network"))));
+
+    if (state != shownTvState)
+    {
+        shownTvState = state;
+        if (state == TvStream::State::failed)
+        {
+            const auto why = tv.getError();
+            tv.clearError();
+            shownTvState = TvStream::State::idle;
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Couldn't stream to the TV", why, "OK", this);
+        }
+    }
+}
+
 void MainComponent::showAbout()
 {
     juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::NoIcon,
@@ -781,7 +889,7 @@ juce::String MainComponent::menuStateKey() const
     juce::String k;
     k << (int) power << (int) mixer.monitorMute.load() << (int) mixer.dim.load() << (int) mixer.mono.load()
       << (int) mixer.printFx.load() << (int) mixer.anySoloed() << (int) editorWindows.size() << (int) (stemsWindow != nullptr)
-      << (int) mixer.tape.isRecording() << (int) mixer.tape.isPlaying() << (int) mixer.tape.hasTape() << (int) showTape << sessionName
+      << (int) mixer.tape.isRecording() << (int) mixer.tape.isPlaying() << (int) mixer.tape.hasTape() << (int) showTape << (int) mixer.tv.isActive() << sessionName
       << "|" << (getZoom ? getZoom() : 1.0f);
     return k;
 }
@@ -796,6 +904,8 @@ void MainComponent::resized()
     scanButton.setBounds (bar.removeFromRight (96));
     bar.removeFromRight (8);
     stemsButton.setBounds (bar.removeFromRight (80));
+    bar.removeFromRight (8);
+    tvButton.setBounds (bar.removeFromRight (62));
     bar.removeFromRight (8);
     zoomButton.setBounds (bar.removeFromRight (62));
     bar.removeFromRight (8);
@@ -844,7 +954,11 @@ void MainComponent::setPower (bool on)
     if (! on && mixer.tape.isRecording())
         tapePanel.toggleRecord();
     if (! on)
+    {
         mixer.tape.pause();
+        if (mixer.tv.isActive())
+            mixer.tv.stop();
+    }
     powerButton.setToggleState (on, juce::dontSendNotification);
     applyEngineConfig();
     markDirty();
@@ -1713,6 +1827,7 @@ void MainComponent::timerCallback()
         a->tickMeters();
     monitor.tickMeters();
     tapePanel.tick();
+    updateTv();
 
     // Apps start and stop all the time; keep states and device lists fresh.
     if (++ticks % 30 == 0)

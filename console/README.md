@@ -95,6 +95,15 @@ PRINT FX and each channel's REC decide what's on the tape. "Sends to" can stay o
 - Back/forward jump 5 seconds (hold to keep going), or drag the position bar. Click the cassette for
   its menu (show the file, open the folder, eject). **View > Cassette Deck** hides the deck.
 
+**Stream to a TV** (the **TV** button, or Mixer > Stream to TV): sends the monitor mix, after its
+inserts, volume and limiter, to a TV or speaker on your network that supports DLNA. On older Sony
+TVs, turn on Settings > Network > Renderer first.
+
+- The TV has to be on the same network as the Mac. macOS asks once to let Rack use the local network.
+- It's uncompressed 44.1 kHz stereo, and the TV plays it about 2 seconds late. Good for music, not video.
+- **Mute this Mac while streaming** (in the same menu) keeps the Mac quiet so you don't hear both.
+- Turning POWER off, quitting Rack or stopping it on the TV ends the stream.
+
 **STEMS** (top): split songs into **Vocals, Drums, Bass and Instruments**, plus an **Instrumental**
 (everything but the vocals). Drop files onto the window or choose them (WAV, AIFF, MP3, M4A, FLAC...);
 several can be queued. The stems are saved as 24-bit WAVs at the song's own sample rate in
@@ -158,6 +167,6 @@ On Linux the app builds with a stand-in engine that feeds test tones, for checki
 Source layout: `SystemAudio_mac.mm` (taps, inputs and outputs joined in one private aggregate device),
 `SystemAudio_stub.cpp` (non-Mac stand-in), `Mixer.*` (channels, aux, monitor, record bus, sessions),
 `PluginChain.*` (insert slots), `PluginScanner.*` (out-of-process scan), `Strips.*` (Console-style
-widgets), `StemsPanel.*` (file stem splitting), `LiveStems.*` (live stem splitting), `TapeDeck.*` / `TapePanel.*` (cassette deck), `stems/` (HTDemucs separation via ONNX Runtime; checked
+widgets), `StemsPanel.*` (file stem splitting), `LiveStems.*` (live stem splitting), `TapeDeck.*` / `TapePanel.*` (cassette deck), `TvStream.*` (DLNA stream to a TV), `stems/` (HTDemucs separation via ONNX Runtime; checked
 against the official PyTorch demucs by `.github/workflows/rack-models.yml`), `MainComponent.*` /
 `Main.cpp` (window).

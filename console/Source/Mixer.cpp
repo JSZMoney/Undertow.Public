@@ -406,6 +406,7 @@ void Mixer::prepare (double newSampleRate, int maxBlockSize)
     sampleRate = newSampleRate;
     blockSize = juce::jlimit (16, sysaudio::maxBlock, maxBlockSize);
     tape.prepare (sampleRate, blockSize);
+    tv.prepare (newSampleRate);
 
     const juce::SpinLock::ScopedLockType sl (structureLock);
     for (auto& c : channels)
@@ -615,6 +616,12 @@ void Mixer::render (const sysaudio::Block& block) noexcept
     }
     mainMeter.push (block.mainL, block.mainR, n);
     mainLimiter.process (block.mainL, block.mainR, n);
+    tv.capture (block.mainL, block.mainR, n);
+    if (tv.silencesLocal())
+    {
+        std::fill (block.mainL, block.mainL + n, 0.0f);
+        std::fill (block.mainR, block.mainR + n, 0.0f);
+    }
 
     // Record bus
     recordChain->process (recL.data(), recR.data(), n);

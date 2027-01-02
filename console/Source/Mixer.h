@@ -5,6 +5,7 @@
 #include "PluginChain.h"
 #include "SystemAudio.h"
 #include "TapeDeck.h"
+#include "TvStream.h"
 
 // A Console-style mixer.
 //   Channel strip: source -> preamp slot + 6 inserts -> fader/pan/mute/solo -> monitor mix,
@@ -138,6 +139,7 @@ public:
     static constexpr float dimDb = -20.0f;
 
     TapeDeck tape;
+    TvStream tv;
 
     // Devices, saved with sessions (the engine Config is built from these)
     std::string outputUid, recordUid, inputUid;
