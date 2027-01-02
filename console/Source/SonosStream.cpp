@@ -286,6 +286,7 @@ void SonosStream::connect (const std::function<bool()>& cancelled)
     if (original.empty())
         original = readGroups (d);
     current = d;
+    setPlaying (d);
     leadRoom = lead;
 
     const bool across = subnetOf (d.host) != subnetOf (localIp);

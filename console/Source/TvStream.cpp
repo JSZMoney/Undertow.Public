@@ -67,6 +67,7 @@ void TvStream::connect (const std::function<bool()>& cancelled)
     if (! openServer (d.host, localIp, 0, Format::pcm))
         return failed ("Couldn't open a port for the stream.");
     current = d;
+    setPlaying (d);
     setName (d.name);
 
     const juce::String id ("<InstanceID>0</InstanceID>");

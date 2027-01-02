@@ -31,12 +31,19 @@ public:
     void capture (const float* l, const float* r, int n) noexcept;
 
     std::atomic<double> hold { 0.0 };
+    double getLag() const { return lag.load(); }
+    double getDrift() const { return drift.load(); }
+    bool isTracking() const { return tracking.load(); }
+    void setReference (double lagAtCalibration) { reference = lagAtCalibration; referenceChanged = true; }
+
     void requestProbe() { probeSentAt = 0.0; probeWanted = true; }
     double getProbeTime() const { return probeSentAt.load(); }
 
 protected:
     class Server;
+    class Tracker;
 
+    void setPlaying (const upnp::Device&);
     void begin (const juce::String& name);
     void shutdown();
     void fail (const juce::String&);
@@ -64,6 +71,13 @@ private:
     std::atomic<int> tickets { 0 };
     juce::String currentName, error;
     std::unique_ptr<Server> server;
+
+    upnp::Device playing;
+    std::atomic<double> lag { -1.0 }, drift { 0.0 }, reference { -1.0 }, trim { 0.0 }, jump { 0.0 };
+    std::atomic<bool> tracking { false }, referenceChanged { false };
+    std::atomic<juce::int64> framesOut { 0 };
+    std::atomic<int> connection { 0 };
+    std::unique_ptr<Tracker> tracker;
 
     JUCE_DECLARE_NON_COPYABLE (CastTarget)
 };

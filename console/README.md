@@ -106,7 +106,8 @@ volume and limiter, to a DLNA TV and any of your Sonos rooms, each with its own 
   mic. Carry the Mac near each one. After both, Rack holds back the faster one. The slider fine-tunes it.
 - It's uncompressed 44.1 kHz stereo and plays a few seconds late. Good for music, not video.
 - **Mute this Mac while casting** keeps the Mac quiet so you don't hear it early.
-- The TV and Sonos run on their own clocks and can drift apart slowly. Untick and retick one to line them up again.
+- The TV and Sonos run on their own clocks, so Rack keeps checking how far along each one is and nudges its
+  speed (0.3% at most) to hold it in place. After a dropout it skips ahead. The window shows how far off each is.
 - Turning POWER off or quitting Rack stops everything.
 
 **STEMS** (top): split songs into **Vocals, Drums, Bass and Instruments**, plus an **Instrumental**

@@ -7,6 +7,8 @@ using State = CastTarget::State;
 CastControl::CastControl (TvStream& t, SonosStream& s, juce::PropertiesFile& p) : tv (t), sonos (s), settings (p)
 {
     offset = settings.getDoubleValue ("castOffset", 0.0);
+    tv.setReference (settings.getDoubleValue ("castLagTv", -1.0));
+    sonos.setReference (settings.getDoubleValue ("castLagSonos", -1.0));
     if (getSonosAddress().isNotEmpty())
         findSonos();
 }
@@ -95,7 +97,14 @@ juce::String CastControl::status() const
         return "Connecting to Sonos...";
     if (tv.isSearching() || sonos.isSearching())
         return "Looking...";
-    return anyLive() ? "Casting the monitor mix." : juce::String();
+    if (! anyLive())
+        return {};
+    juce::String s ("Casting.");
+    for (auto* t : { static_cast<const CastTarget*> (&tv), static_cast<const CastTarget*> (&sonos) })
+        if (t->isPulling())
+            s << (t == &tv ? " TV: " : " Sonos: ")
+              << (t->isTracking() ? (juce::String (juce::roundToInt (t->getDrift() * 1000.0)) + " ms off.") : juce::String ("checking its timing..."));
+    return s;
 }
 
 void CastControl::watch (CastTarget& t, State& seen, const juce::String& title)
@@ -138,6 +147,9 @@ void CastControl::tick()
     else if (meter.getState() == DelayMeter::State::done)
     {
         (measuringTv ? tvDelay : sonosDelay) = meter.getDelay();
+        auto& target = measuringTv ? static_cast<CastTarget&> (tv) : sonos;
+        settings.setValue (measuringTv ? "castLagTv" : "castLagSonos", target.getLag());
+        target.setReference (target.getLag());
         note = juce::String (measuringTv ? "TV" : "Sonos") + " delay: " + juce::String (meter.getDelay(), 2) + " s. ";
         if (tvDelay >= 0.0 && sonosDelay >= 0.0)
         {

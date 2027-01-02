@@ -183,9 +183,14 @@ private:
             writeWavHeader();
         delayed.clear();
         probeAt = -1;
+        skip = 0;
         inL.clear();
         inR.clear();
         owner.fifo.finishedRead (owner.fifo.getNumReady());
+        owner.framesOut = 0;
+        owner.trim = 0.0;
+        owner.jump = 0.0;
+        ++owner.connection;
         lastAudio = lastTick = now();
         lostAt = 0.0;
         owner.wanted = true;
@@ -258,24 +263,14 @@ private:
             });
             lastAudio = t;
 
-            const double ratio = rate / streamRate;
+            const double ratio = rate / streamRate * (1.0 + owner.trim.load());
             const int count = (int) (((double) inL.size() - 2.0) / ratio);
             if (count > 0)
             {
                 outL.resize ((size_t) count);
                 outR.resize ((size_t) count);
-                int used = count;
-                if (juce::approximatelyEqual (ratio, 1.0))
-                {
-                    std::copy_n (inL.begin(), count, outL.begin());
-                    std::copy_n (inR.begin(), count, outR.begin());
-                }
-                else
-                {
-                    used = resampleL.process (ratio, inL.data(), outL.data(), count);
-                    resampleR.process (ratio, inR.data(), outR.data(), count);
-                }
-                used = juce::jmin (used, (int) inL.size());
+                const int used = juce::jmin (resampleL.process (ratio, inL.data(), outL.data(), count), (int) inL.size());
+                resampleR.process (ratio, inR.data(), outR.data(), count);
                 inL.erase (inL.begin(), inL.begin() + used);
                 inR.erase (inR.begin(), inR.begin() + used);
                 emit (outL.data(), outR.data(), count);
@@ -313,8 +308,23 @@ private:
             delayed.push_back ({ 0.0f, 0.0f });
         while (delayed.size() > target)
             delayed.pop_front();
+        if (const double move = owner.jump.exchange (0.0); move > 0.0)
+            skip += (int) (move * streamRate);
+        else if (move < 0.0)
+            for (int i = (int) (-move * streamRate); --i >= 0;)
+            {
+                put (0.0f);
+                put (0.0f);
+                ++owner.framesOut;
+            }
         for (int i = 0; i < n; ++i)
         {
+            if (skip > 0)
+            {
+                --skip;
+                continue;
+            }
+            ++owner.framesOut;
             delayed.push_back ({ l[i], r[i] });
             put (delayed.front().first);
             put (delayed.front().second);
@@ -362,8 +372,130 @@ private:
     size_t sent = 0;
     std::vector<float> inL, inR, outL, outR, probeSignal;
     std::deque<std::pair<float, float>> delayed;
-    int probeAt = -1;
+    int probeAt = -1, skip = 0;
     juce::WindowedSincInterpolator resampleL, resampleR;
+};
+
+class CastTarget::Tracker final : public juce::Thread
+{
+public:
+    explicit Tracker (CastTarget& t) : Thread ("Cast timing"), owner (t) { startThread(); }
+    ~Tracker() override { stopThread (8000); }
+
+    void run() override
+    {
+        while (! threadShouldExit())
+        {
+            if (! owner.isPulling() || owner.connection.load() != seen)
+            {
+                seen = owner.connection.load();
+                forget();
+                wait (owner.isPulling() ? 4000 : 250);
+                continue;
+            }
+            const double found = measure();
+            if (found >= 0.0 && owner.isPulling() && owner.connection.load() == seen)
+                follow (found);
+            wait (base < 0.0 || astray > 0 ? 1000 : 8000);
+        }
+    }
+
+private:
+    void forget()
+    {
+        recent.clear();
+        base = -1.0;
+        learned = 0.0;
+        astray = 0;
+        owner.tracking = false;
+        owner.drift = 0.0;
+        owner.lag = -1.0;
+    }
+
+    double measure()
+    {
+        upnp::Device d;
+        {
+            const juce::ScopedLock sl (owner.lock);
+            d = owner.playing;
+        }
+        if (! d.canPlay())
+            return -1.0;
+        double best = 1.0e9;
+        const double end = now() + 1.25;
+        int good = 0;
+        while (! threadShouldExit() && owner.isPulling() && now() < end)
+        {
+            const double before = sent(), started = now();
+            juce::String problem;
+            const auto reply = upnp::soap (d, upnp::avTransport, "GetPositionInfo", "<InstanceID>0</InstanceID>", 1500, problem);
+            if (now() - started > 0.25 || reply == nullptr)
+            {
+                wait (60);
+                continue;
+            }
+            const auto parts = juce::StringArray::fromTokens (upnp::textOf (*reply, "RelTime"), ":", {});
+            if (parts.size() != 3 || ! parts[2].containsOnly ("0123456789."))
+                return -1.0;
+            const double played = parts[0].getIntValue() * 3600 + parts[1].getIntValue() * 60 + parts[2].getDoubleValue();
+            if (played > 0.0)
+            {
+                best = juce::jmin (best, (before + sent()) * 0.5 - played);
+                ++good;
+            }
+            wait (50);
+        }
+        return good >= 5 && best > -5.0 && best < 20.0 ? best + 5.0 : -1.0;
+    }
+
+    double sent() const { return ((double) owner.framesOut.load()) / streamRate + owner.fifo.getNumReady() / owner.rate.load(); }
+
+    void follow (double found)
+    {
+        recent.push_back (found);
+        if (recent.size() > 5)
+            recent.erase (recent.begin());
+        auto sorted = recent;
+        std::sort (sorted.begin(), sorted.end());
+        const double middle = sorted[sorted.size() / 2];
+        owner.lag = middle;
+        if (owner.referenceChanged.exchange (false))
+            base = -1.0;
+        if (base < 0.0)
+        {
+            if (recent.size() < 4 || sorted.back() - sorted.front() > 0.2)
+                return;
+            const double calibrated = owner.reference.load();
+            base = calibrated >= 0.0 && std::abs (middle - calibrated) < 1.0 ? calibrated : middle;
+            owner.tracking = true;
+        }
+        astray = std::abs (found - base) > 0.25 ? astray + 1 : 0;
+        if (astray >= 3)
+        {
+            const auto last = std::minmax_element (recent.end() - 3, recent.end());
+            if (*last.second - *last.first < 0.15)
+            {
+                owner.trim = learned;
+                owner.jump = (*last.first + *last.second) * 0.5 - base;
+                recent.clear();
+                astray = 0;
+                wait (3000);
+            }
+            return;
+        }
+        if (astray > 0)
+            return;
+        const double off = middle - base;
+        owner.drift = off;
+        if (std::abs (off) < 0.15)
+            learned = juce::jlimit (-0.002, 0.002, learned + off * 9.0 / 6000.0);
+        owner.trim = juce::jlimit (-0.003, 0.003, off / 40.0 + learned);
+    }
+
+    CastTarget& owner;
+    std::vector<double> recent;
+    double base = -1.0, learned = 0.0;
+    int seen = -1, astray = 0;
 };
 
 CastTarget::CastTarget() : fifoL ((size_t) fifoSize), fifoR ((size_t) fifoSize) {}
@@ -373,6 +505,7 @@ void CastTarget::closeServer() { server.reset(); }
 void CastTarget::shutdown()
 {
     quit = true;
+    tracker.reset();
     stop();
     finder.removeAllJobs (true, 8000);
     while (control.getNumJobs() > 0)
@@ -430,6 +563,12 @@ void CastTarget::fail (const juce::String& why)
     state = State::failed;
 }
 
+void CastTarget::setPlaying (const upnp::Device& d)
+{
+    const juce::ScopedLock sl (lock);
+    playing = d;
+}
+
 void CastTarget::setName (const juce::String& name)
 {
     const juce::ScopedLock sl (lock);
@@ -455,6 +594,8 @@ void CastTarget::accepted()
 void CastTarget::begin (const juce::String& name)
 {
     setName (name);
+    if (tracker == nullptr)
+        tracker = std::make_unique<Tracker> (*this);
     const int ticket = ++tickets;
     state = State::connecting;
     control.addJob ([this, ticket] {
