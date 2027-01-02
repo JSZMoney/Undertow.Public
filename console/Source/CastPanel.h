@@ -37,6 +37,8 @@ public:
     std::vector<Active> playing() const;
     double getDelay (const juce::String& id) const;
     void setDelay (const juce::String& id, double seconds);
+    bool areVolumesSynced() const { return settings.getBoolValue ("castSyncVolumes", false); }
+    void setVolumesSynced (bool on) { settings.setValue ("castSyncVolumes", on); }
     void measure (const juce::String& id);
     juce::String status() const;
 
@@ -98,6 +100,7 @@ private:
     void rebuild();
     juce::String layoutKey() const;
     void setUpVolume (Row&, const juce::String& location);
+    std::vector<Row*> activeRows() const;
 
     CastControl& cast;
     std::function<bool()> powered, macMuted;
@@ -105,7 +108,9 @@ private:
     std::vector<std::unique_ptr<DelayRow>> delayRows;
     juce::Label tvTitle { {}, "TV" }, sonosTitle { {}, "SONOS" }, delayTitle { {}, "DELAY" }, delayText, statusText;
     juce::TextButton findTv { "Look for TVs" }, findSonos { "Look for rooms" }, sonosAddress { "Speaker IP..." };
-    juce::ToggleButton muteMac { "Mute this Mac while casting" };
+    juce::ToggleButton muteMac { "Mute this Mac while casting" }, syncVolumes { "Sync volumes" };
+    std::map<juce::String, int> volumesAtDrag;
+    int ticks = 0;
     std::unique_ptr<juce::AlertWindow> dialog;
     juce::String shownKey;
 };

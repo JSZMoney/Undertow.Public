@@ -363,6 +363,10 @@ CastPanel::CastPanel (CastControl& c, std::function<bool()> isPowered, std::func
     muteMac.setToggleState (macMuted(), juce::dontSendNotification);
     muteMac.onClick = [this, setMac] { setMac (muteMac.getToggleState()); };
     addAndMakeVisible (muteMac);
+    syncVolumes.setToggleState (cast.areVolumesSynced(), juce::dontSendNotification);
+    syncVolumes.setTooltip ("Moving one volume moves every ticked TV and room by the same amount");
+    syncVolumes.onClick = [this] { cast.setVolumesSynced (syncVolumes.getToggleState()); };
+    addAndMakeVisible (syncVolumes);
 
     setSize (420, 460);
     rebuild();
@@ -387,9 +391,38 @@ juce::String CastPanel::layoutKey() const
 void CastPanel::setUpVolume (Row& row, const juce::String& location)
 {
     row.location = location;
-    row.volume.onValueChange = [this, location, slider = &row.volume] { cast.volumes.set (location, juce::roundToInt (slider->getValue())); };
+    row.volume.onDragStart = [this, location] {
+        volumesAtDrag.clear();
+        const auto rows = activeRows();
+        if (cast.areVolumesSynced() && std::any_of (rows.begin(), rows.end(), [&] (auto* r) { return r->location == location; }))
+            for (auto* r : rows)
+                if (const int v = cast.volumes.get (r->location); v >= 0)
+                    volumesAtDrag[r->location] = v;
+    };
+    row.volume.onDragEnd = [this] { volumesAtDrag.clear(); };
+    row.volume.onValueChange = [this, location, slider = &row.volume] {
+        const int v = juce::roundToInt (slider->getValue());
+        cast.volumes.set (location, v);
+        if (const auto start = volumesAtDrag.find (location); start != volumesAtDrag.end())
+            for (auto& [other, before] : volumesAtDrag)
+                if (other != location)
+                    cast.volumes.set (other, before + v - start->second);
+    };
     cast.volumes.request (location);
     addAndMakeVisible (row);
+}
+
+std::vector<CastPanel::Row*> CastPanel::activeRows() const
+{
+    std::vector<Row*> out;
+    const auto wanted = cast.sonos.getWanted();
+    for (auto& r : tvRows)
+        if (cast.isTvOn (r->id))
+            out.push_back (r.get());
+    for (auto& r : roomRows)
+        if (wanted.contains (r->id))
+            out.push_back (r.get());
+    return out;
 }
 
 void CastPanel::rebuild()
@@ -446,6 +479,9 @@ void CastPanel::timerCallback()
         rebuild();
         return;
     }
+    if (++ticks % 30 == 0 && ! isMouseButtonDown (true))
+        for (auto* r : activeRows())
+            cast.volumes.request (r->location);
     const bool power = powered();
     const auto wanted = cast.sonos.getWanted();
     const auto refresh = [&] (Row& row, bool on) {
@@ -504,7 +540,9 @@ void CastPanel::resized()
     for (auto& row : delayRows)
         row->setBounds (r.removeFromTop (28));
     r.removeFromTop (12);
-    muteMac.setBounds (r.removeFromTop (26));
+    auto toggles = r.removeFromTop (26);
+    syncVolumes.setBounds (toggles.removeFromRight (130));
+    muteMac.setBounds (toggles);
     r.removeFromTop (6);
     statusText.setBounds (r);
 }

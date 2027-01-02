@@ -103,12 +103,13 @@ PRINT FX and each channel's REC decide what's on the tape. "Sends to" can stay o
 
 **Cast** (the **CAST** button, or Mixer > Cast to TV and Sonos): sends the monitor mix, after its inserts,
 volume and limiter, to up to four DLNA TVs and any of your Sonos rooms, each with its own volume.
+Tick **Sync volumes** to move them all together; the differences between them stay.
 
 - **TVs**: the TV has to be on. Older Sonys need Settings > Network > Renderer. Samsungs may ask you to
   allow the Mac. If a TV refuses volume changes (common with a soundbar), Rack turns its stream down instead.
 - **Sonos**: tick rooms to play in them. Rack stops what they're playing and groups them. When you untick
-  them it stops them, unloads its stream and puts your groups back,
-  unless someone else is using those speakers.
+  them it stops them, unloads its stream and puts your groups back, unless
+  someone else is using those speakers.
 - **Another network** (a second router): click **Speaker IP...** and enter one Sonos speaker's address. Rack
   then looks for TVs on that network too, and asks your router (UPnP) to open a port for each one while casting
   (53535 for Sonos, 53541 to 53544 for TVs).
