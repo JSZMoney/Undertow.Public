@@ -139,6 +139,24 @@ void SonosStream::silence (const Room& room)
     command (room, "SetAVTransportURI", uriArgs ("x-rincon-queue:" + room.uuid + "#0", {}), ignored);
 }
 
+bool SonosStream::isBusy (const Room& room)
+{
+    upnp::Device d;
+    juce::String ignored;
+    if (! upnp::describe (room.location, d))
+        return true;
+    const auto reply = upnp::soap (d, avTransport, "GetTransportInfo", instance, 4000, ignored);
+    const auto state = reply != nullptr ? upnp::textOf (*reply, "CurrentTransportState") : juce::String ("PLAYING");
+    return state == "PLAYING" || state == "TRANSITIONING";
+}
+
+bool SonosStream::isStillOurs() const
+{
+    juce::String ignored;
+    const auto reply = upnp::soap (current, avTransport, "GetMediaInfo", instance, 3000, ignored);
+    return reply != nullptr && ourUrl.isNotEmpty() && upnp::textOf (*reply, "CurrentURI") == ourUrl;
+}
+
 bool SonosStream::leave (const Room& room, juce::String& problem)
 {
     return command (room, "BecomeCoordinatorOfStandaloneGroup", instance, problem);
@@ -154,6 +172,9 @@ bool SonosStream::arrange (const upnp::Device& d, const Room& lead, const std::v
     const auto isIn = [] (const std::vector<Room>& list, const Room& r) {
         return std::any_of (list.begin(), list.end(), [&] (auto& x) { return x.uuid == r.uuid; });
     };
+    touched.addIfNotAlreadyThere (lead.uuid);
+    for (auto& o : others)
+        touched.addIfNotAlreadyThere (o.uuid);
     std::vector<Room> present;
     for (auto& g : readGroups (d))
         if (isIn (g.members, lead))
@@ -168,7 +189,10 @@ bool SonosStream::arrange (const upnp::Device& d, const Room& lead, const std::v
         }
     for (auto& r : present)
         if (r.uuid != lead.uuid && ! isIn (others, r) && leave (r, problem))
+        {
+            touched.addIfNotAlreadyThere (r.uuid);
             silence (r);
+        }
     bool ok = true;
     for (auto& r : others)
         if (! isIn (present, r))
@@ -179,47 +203,56 @@ bool SonosStream::arrange (const upnp::Device& d, const Room& lead, const std::v
 void SonosStream::restore()
 {
     const auto before = std::move (original);
+    const auto ours = touched;
     original.clear();
+    touched.clear();
     juce::String ignored;
+
+    for (auto& g : readGroups (current))
+        if (g.lead == leadRoom.uuid)
+            for (auto& m : g.members)
+                if (m.uuid != g.lead && ours.contains (m.uuid) && leave (m, ignored))
+                    silence (m);
+
     for (int attempt = 0; attempt < 3; ++attempt)
     {
+        juce::Thread::sleep (300);
         std::map<juce::String, juce::String> leads;
         for (auto& g : readGroups (current))
             for (auto& m : g.members)
                 leads[m.uuid] = g.lead;
-        if (leads.empty())
-            return;
-        int changes = 0;
+        bool changed = false;
         for (auto& g : before)
+        {
+            const auto lead = std::find_if (g.members.begin(), g.members.end(), [&] (auto& m) { return m.uuid == g.lead; });
+            if (lead == g.members.end() || leads[g.lead] != g.lead)
+                continue;
+            std::vector<Room> returning;
             for (auto& m : g.members)
-                if (m.uuid == g.lead && leads[m.uuid] != m.uuid)
-                {
-                    if (leave (m, ignored))
-                        silence (m);
-                    ++changes;
-                }
-        for (auto& g : before)
-            for (auto& m : g.members)
-                if (m.uuid != g.lead && leads[m.uuid] != g.lead)
-                {
-                    join (m, g.lead, ignored);
-                    ++changes;
-                }
-        if (changes == 0)
+                if (m.uuid != g.lead && (ours.contains (m.uuid) || ours.contains (g.lead)) && leads[m.uuid] == m.uuid && ! isBusy (m))
+                    returning.push_back (m);
+            if (returning.empty() || isBusy (*lead))
+                continue;
+            for (auto& m : returning)
+                changed = join (m, g.lead, ignored) || changed;
+        }
+        if (! changed)
             return;
-        juce::Thread::sleep (300);
     }
 }
 
 void SonosStream::disconnect()
 {
     juce::String ignored;
-    if (current.canPlay())
+    if (current.canPlay() && isStillOurs())
     {
         upnp::soap (current, avTransport, "Stop", instance, 3000, ignored);
         upnp::soap (current, avTransport, "SetAVTransportURI", uriArgs ("x-rincon-queue:" + leadRoom.uuid + "#0", {}), 3000, ignored);
         restore();
     }
+    original.clear();
+    touched.clear();
+    ourUrl.clear();
     current = {};
     leadRoom = {};
     router.close();
@@ -241,7 +274,7 @@ void SonosStream::connect (const std::function<bool()>& cancelled)
     others.erase (others.begin());
 
     juce::String problem, localIp, outside;
-    if (current.canPlay() && leadRoom.uuid != lead.uuid)
+    if (current.canPlay() && leadRoom.uuid != lead.uuid && isStillOurs())
         silence (leadRoom);
 
     upnp::Device d;
@@ -272,6 +305,7 @@ void SonosStream::connect (const std::function<bool()>& cancelled)
         return;
 
     const auto url = streamUrl (across ? outside : juce::String());
+    ourUrl = url;
     juce::String meta;
     meta << "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" "
             "xmlns:r=\"urn:schemas-rinconnetworks-com:metadata-1-0/\" xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\">"

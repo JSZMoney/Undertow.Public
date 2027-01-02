@@ -30,6 +30,8 @@ private:
     static std::vector<Group> readGroups (const upnp::Device&);
     static bool command (const Room&, const juce::String& action, const juce::String& args, juce::String& problem);
     static void silence (const Room&);
+    static bool isBusy (const Room&);
+    bool isStillOurs() const;
     static bool leave (const Room&, juce::String& problem);
     static bool join (const Room&, const juce::String& lead, juce::String& problem);
 
@@ -49,4 +51,6 @@ private:
     upnp::RouterPort router;
     Room leadRoom;
     std::vector<Group> original;
+    juce::StringArray touched;
+    juce::String ourUrl;
 };
