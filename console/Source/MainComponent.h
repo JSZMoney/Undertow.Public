@@ -1,6 +1,7 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include "CastPanel.h"
 #include "Mixer.h"
 #include "Strips.h"
 #include "SystemAudio.h"
@@ -109,12 +110,10 @@ private:
     juce::String sessionName;
 
     // Top bar
-    juce::TextButton powerButton { "POWER" }, sessionButton, scanButton { "Plug-ins..." }, stemsButton { "STEMS" }, tvButton { "TV" }, zoomButton;
-    void showTvMenu();
-    void openTvMenu();
-    void updateTv();
-    TvStream::State shownTvState = TvStream::State::idle;
-    bool tvMenuWaiting = false;
+    juce::TextButton powerButton { "POWER" }, sessionButton, scanButton { "Plug-ins..." }, stemsButton { "STEMS" }, castButton { "CAST" }, zoomButton;
+    void showCast();
+    void updateCast();
+    std::unique_ptr<CastControl> cast;
     void showZoomMenu();
     void resetPanelSizes();
     void showAbout();
@@ -144,7 +143,7 @@ private:
     std::string shownDefaultOut, shownDefaultIn;
 
     std::map<std::pair<PluginChain*, int>, std::unique_ptr<juce::DocumentWindow>> editorWindows;
-    std::unique_ptr<juce::DocumentWindow> scannerWindow, stemsWindow;
+    std::unique_ptr<juce::DocumentWindow> scannerWindow, stemsWindow, castWindow;
     std::unique_ptr<juce::AlertWindow> textDialog;
     juce::TooltipWindow tooltips { this, 600 };
 

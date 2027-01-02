@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.22)
 # Mac: universal binary, and 14.2 is the first macOS with Core Audio process taps.
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "")
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.2" CACHE STRING "")
-project(UndertowRack VERSION 2.8.0 LANGUAGES C CXX)
+project(UndertowRack VERSION 2.9.0 LANGUAGES C CXX)
 
 if(APPLE)
     enable_language(OBJCXX)
@@ -44,7 +44,7 @@ juce_add_gui_app(UndertowRack
     <key>NSDocumentsFolderUsageDescription</key>
     <string>Undertow Rack saves cassette recordings in your Documents folder.</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Undertow Rack finds TVs on your network and streams the mix to them.</string>
+    <string>Undertow Rack finds TVs and Sonos speakers on your network and streams the mix to them.</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.2</string>
   </dict>
@@ -52,17 +52,22 @@ juce_add_gui_app(UndertowRack
 ]])
 
 target_sources(UndertowRack PRIVATE
+    Source/CastPanel.cpp
+    Source/CastTarget.cpp
+    Source/DelayMeter.cpp
     Source/LiveStems.cpp
     Source/Main.cpp
     Source/MainComponent.cpp
     Source/Mixer.cpp
     Source/PluginChain.cpp
     Source/PluginScanner.cpp
+    Source/SonosStream.cpp
     Source/StemsPanel.cpp
     Source/Strips.cpp
     Source/TapeDeck.cpp
     Source/TapePanel.cpp
     Source/TvStream.cpp
+    Source/Upnp.cpp
     Source/stems/StemSeparator.cpp)
 
 # ONNX Runtime (MIT) runs the stem-separation model. The prebuilt library is downloaded at
@@ -126,6 +131,7 @@ target_link_libraries(UndertowRack
     PRIVATE
         juce::juce_audio_utils
         juce::juce_cryptography
+        juce::juce_dsp
     PUBLIC
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags)

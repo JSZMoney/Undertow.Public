@@ -407,6 +407,7 @@ void Mixer::prepare (double newSampleRate, int maxBlockSize)
     blockSize = juce::jlimit (16, sysaudio::maxBlock, maxBlockSize);
     tape.prepare (sampleRate, blockSize);
     tv.prepare (newSampleRate);
+    sonos.prepare (newSampleRate);
 
     const juce::SpinLock::ScopedLockType sl (structureLock);
     for (auto& c : channels)
@@ -617,7 +618,8 @@ void Mixer::render (const sysaudio::Block& block) noexcept
     mainMeter.push (block.mainL, block.mainR, n);
     mainLimiter.process (block.mainL, block.mainR, n);
     tv.capture (block.mainL, block.mainR, n);
-    if (tv.silencesLocal())
+    sonos.capture (block.mainL, block.mainR, n);
+    if (castMutesLocal.load (std::memory_order_relaxed) && (tv.isPulling() || sonos.isPulling()))
     {
         std::fill (block.mainL, block.mainL + n, 0.0f);
         std::fill (block.mainR, block.mainR + n, 0.0f);

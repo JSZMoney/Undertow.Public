@@ -95,14 +95,19 @@ PRINT FX and each channel's REC decide what's on the tape. "Sends to" can stay o
 - Back/forward jump 5 seconds (hold to keep going), or drag the position bar. Click the cassette for
   its menu (show the file, open the folder, eject). **View > Cassette Deck** hides the deck.
 
-**Stream to a TV** (the **TV** button, or Mixer > Stream to TV): sends the monitor mix, after its
-inserts, volume and limiter, to a TV or speaker on your network that supports DLNA. On older Sony
-TVs, turn on Settings > Network > Renderer first.
+**Cast** (the **CAST** button, or Mixer > Cast to TV and Sonos): sends the monitor mix, after its inserts,
+volume and limiter, to a DLNA TV and any of your Sonos rooms, each with its own volume.
 
-- The TV has to be on the same network as the Mac. macOS asks once to let Rack use the local network.
-- It's uncompressed 44.1 kHz stereo, and the TV plays it about 2 seconds late. Good for music, not video.
-- **Mute this Mac while streaming** (in the same menu) keeps the Mac quiet so you don't hear both.
-- Turning POWER off, quitting Rack or stopping it on the TV ends the stream.
+- **TV**: on older Sony TVs, turn on Settings > Network > Renderer first, then click **Look for TVs**.
+- **Sonos**: tick rooms to play in them. Rack groups them, and puts your groups back when you stop.
+  If Sonos is on a different network (a second router), click **Speaker IP...** and enter one speaker's
+  address. Rack then asks your router (UPnP) to open port 53535 while it's casting, and closes it after.
+- **Timing**: **Measure at TV** and **Measure at Sonos** play three chirps and time them with the Mac's
+  mic. Carry the Mac near each one. After both, Rack holds back the faster one. The slider fine-tunes it.
+- It's uncompressed 44.1 kHz stereo and plays a few seconds late. Good for music, not video.
+- **Mute this Mac while casting** keeps the Mac quiet so you don't hear it early.
+- The TV and Sonos run on their own clocks and can drift apart slowly. Untick and retick one to line them up again.
+- Turning POWER off or quitting Rack stops everything.
 
 **STEMS** (top): split songs into **Vocals, Drums, Bass and Instruments**, plus an **Instrumental**
 (everything but the vocals). Drop files onto the window or choose them (WAV, AIFF, MP3, M4A, FLAC...);
@@ -167,6 +172,6 @@ On Linux the app builds with a stand-in engine that feeds test tones, for checki
 Source layout: `SystemAudio_mac.mm` (taps, inputs and outputs joined in one private aggregate device),
 `SystemAudio_stub.cpp` (non-Mac stand-in), `Mixer.*` (channels, aux, monitor, record bus, sessions),
 `PluginChain.*` (insert slots), `PluginScanner.*` (out-of-process scan), `Strips.*` (Console-style
-widgets), `StemsPanel.*` (file stem splitting), `LiveStems.*` (live stem splitting), `TapeDeck.*` / `TapePanel.*` (cassette deck), `TvStream.*` (DLNA stream to a TV), `stems/` (HTDemucs separation via ONNX Runtime; checked
+widgets), `StemsPanel.*` (file stem splitting), `LiveStems.*` (live stem splitting), `TapeDeck.*` / `TapePanel.*` (cassette deck), `CastTarget.*` / `TvStream.*` / `SonosStream.*` / `Upnp.*` / `DelayMeter.*` / `CastPanel.*` (casting to a TV and Sonos), `stems/` (HTDemucs separation via ONNX Runtime; checked
 against the official PyTorch demucs by `.github/workflows/rack-models.yml`), `MainComponent.*` /
 `Main.cpp` (window).

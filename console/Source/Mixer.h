@@ -5,6 +5,7 @@
 #include "PluginChain.h"
 #include "SystemAudio.h"
 #include "TapeDeck.h"
+#include "SonosStream.h"
 #include "TvStream.h"
 
 // A Console-style mixer.
@@ -140,6 +141,8 @@ public:
 
     TapeDeck tape;
     TvStream tv;
+    SonosStream sonos;
+    std::atomic<bool> castMutesLocal { true };
 
     // Devices, saved with sessions (the engine Config is built from these)
     std::string outputUid, recordUid, inputUid;
