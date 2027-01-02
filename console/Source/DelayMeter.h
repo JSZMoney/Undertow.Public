@@ -20,7 +20,7 @@ public:
     juce::String getError() const { return error; }
     void clear() { if (state == State::done || state == State::failed) state = State::idle; }
 
-    static constexpr double listenTime = 9.0;
+    static constexpr double listenTime = 13.0;
 
 private:
     void audioDeviceIOCallbackWithContext (const float* const* input, int numInputs, float* const* output, int numOutputs,

@@ -251,7 +251,9 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
     castButton.setTooltip ("Cast the monitor mix to a TV and Sonos speakers");
     addAndMakeVisible (castButton);
     mixer.castMutesLocal = settings.getBoolValue ("tvMuteLocal", true);
-    cast = std::make_unique<CastControl> (mixer.tv, mixer.sonos, settings);
+    cast = std::make_unique<CastControl> (mixer.tvs, mixer.sonos, settings);
+    cast->isMacMuted = [this] { return mixer.castMutesLocal.load(); };
+    cast->onMacHold = [this] (double seconds) { mixer.localDelay = seconds; };
     cast->onError = [this] (const juce::String& title, const juce::String& message) {
         juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, title, message, "OK", this);
     };
@@ -367,6 +369,7 @@ MainComponent::~MainComponent()
     stemsWindow.reset();
     castWindow.reset();
     cast->stopAll();
+    cast->prepareToQuit();
     cast.reset();
     textDialog.reset();
     strips.clear();

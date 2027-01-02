@@ -4,21 +4,50 @@
 namespace colours = ui::colours;
 using State = CastTarget::State;
 
-CastControl::CastControl (TvStream& t, SonosStream& s, juce::PropertiesFile& p) : tv (t), sonos (s), settings (p)
+static const juce::String sonosId ("Sonos");
+
+CastControl::CastControl (Tvs& t, SonosStream& s, juce::PropertiesFile& p) : sonos (s), tvs (t), settings (p)
 {
-    offset = settings.getDoubleValue ("castOffset", 0.0);
-    tv.setReference (settings.getDoubleValue ("castLagTv", -1.0));
-    sonos.setReference (settings.getDoubleValue ("castLagSonos", -1.0));
+    known = settings.getXmlValue ("castDevices");
+    if (known == nullptr)
+    {
+        known = std::make_unique<juce::XmlElement> ("CAST");
+        const double offset = settings.getDoubleValue ("castOffset", 0.0);
+        if (const auto name = settings.getValue ("tvName"); name.isNotEmpty())
+        {
+            auto* tv = entry (name);
+            tv->setAttribute ("location", settings.getValue ("tvLocation"));
+            tv->setAttribute ("delay", juce::jmax (0.0, -offset));
+            tv->setAttribute ("lag", settings.getDoubleValue ("castLagTv", -1.0));
+        }
+        entry (sonosId)->setAttribute ("delay", juce::jmax (0.0, offset));
+        entry (sonosId)->setAttribute ("lag", settings.getDoubleValue ("castLagSonos", -1.0));
+        save();
+    }
+    sonos.setReference (entry (sonosId)->getDoubleAttribute ("lag", -1.0));
     if (getSonosAddress().isNotEmpty())
         findSonos();
 }
+
+juce::XmlElement* CastControl::entry (const juce::String& id) const
+{
+    if (auto* e = known->getChildByAttribute ("id", id))
+        return e;
+    auto* e = known->createNewChildElement ("DEVICE");
+    e->setAttribute ("id", id);
+    return e;
+}
+
+void CastControl::save() { settings.setValue ("castDevices", known.get()); }
+
+void CastControl::findTvs() { finder.search (upnp::subnetOf (getSonosAddress())); }
 
 void CastControl::findSonos()
 {
     juce::StringArray addresses;
     addresses.add (getSonosAddress());
     for (auto& r : sonos.getRooms())
-        addresses.addIfNotAlreadyThere (r.location.fromFirstOccurrenceOf ("//", false, false).upToFirstOccurrenceOf (":", false, false));
+        addresses.addIfNotAlreadyThere (upnp::hostOf (r.location));
     addresses.removeEmptyStrings();
     sonos.search (addresses);
 }
@@ -31,24 +60,57 @@ void CastControl::setSonosAddress (const juce::String& address)
 
 std::vector<upnp::Device> CastControl::tvChoices() const
 {
-    auto devices = tv.getDevices();
-    const auto location = settings.getValue ("tvLocation"), name = settings.getValue ("tvName");
-    if (location.isNotEmpty()
-        && std::none_of (devices.begin(), devices.end(), [&] (auto& d) { return d.location == location || d.name == name; }))
+    auto devices = finder.getDevices();
+    for (auto* e : known->getChildIterator())
     {
-        upnp::Device last;
-        last.name = name;
-        last.location = location;
-        devices.insert (devices.begin(), last);
+        const auto id = e->getStringAttribute ("id"), location = e->getStringAttribute ("location");
+        if (location.isEmpty() || std::any_of (devices.begin(), devices.end(), [&] (auto& d) { return d.name == id; }))
+            continue;
+        upnp::Device d;
+        d.name = id;
+        d.location = location;
+        devices.push_back (d);
     }
+    std::sort (devices.begin(), devices.end(), [] (auto& a, auto& b) { return a.name.compareNatural (b.name) < 0; });
     return devices;
 }
 
-void CastControl::startTv (const upnp::Device& d)
+bool CastControl::isTvOn (const juce::String& name) const
 {
-    settings.setValue ("tvLocation", d.location);
-    settings.setValue ("tvName", d.name);
-    tv.start (d.location, d.name);
+    for (size_t i = 0; i < tvs.size(); ++i)
+        if (tvNames[i] == name && tvs[i].isActive())
+            return true;
+    return false;
+}
+
+void CastControl::setTv (const upnp::Device& d, bool on)
+{
+    for (size_t i = 0; i < tvs.size(); ++i)
+        if (tvNames[i] == d.name && tvs[i].isActive())
+        {
+            if (! on)
+            {
+                seenTvs[i] = CastTarget::State::idle;
+                tvs[i].stop();
+            }
+            return;
+        }
+    if (! on)
+        return;
+    for (size_t i = 0; i < tvs.size(); ++i)
+        if (! tvs[i].isActive())
+        {
+            auto* e = entry (d.name);
+            e->setAttribute ("location", d.location);
+            save();
+            tvNames[i] = d.name;
+            tvs[i].setReference (e->getDoubleAttribute ("lag", -1.0));
+            tvs[i].gain = 1.0f;
+            if (e->hasAttribute ("volume"))
+                volumes.setOwn (d.location, e->getIntAttribute ("volume", 100));
+            tvs[i].start (d.location, d.name, 53541 + (int) i);
+            return;
+        }
 }
 
 void CastControl::setRoom (const juce::String& uuid, bool on)
@@ -57,86 +119,144 @@ void CastControl::setRoom (const juce::String& uuid, bool on)
     wanted.removeString (uuid);
     if (on)
         wanted.add (uuid);
+    if (wanted.isEmpty())
+        seenSonos = CastTarget::State::idle;
     sonos.setRooms (wanted);
+}
+
+bool CastControl::anyActive() const
+{
+    return sonos.isActive() || std::any_of (tvs.begin(), tvs.end(), [] (auto& t) { return t.isActive(); });
+}
+
+void CastControl::prepareToQuit()
+{
+    for (auto& t : tvs)
+        t.prepareToQuit();
+    sonos.prepareToQuit();
 }
 
 void CastControl::stopAll()
 {
     meter.cancel();
-    if (tv.isActive())
-        tv.stop();
+    for (size_t i = 0; i < tvs.size(); ++i)
+        if (tvs[i].isActive())
+        {
+            seenTvs[i] = CastTarget::State::idle;
+            tvs[i].stop();
+        }
     if (sonos.isActive())
+    {
+        seenSonos = CastTarget::State::idle;
         sonos.setRooms ({});
+    }
 }
 
-void CastControl::setOffset (double seconds)
+std::vector<CastControl::Active> CastControl::playing() const
 {
-    offset = juce::jlimit (-5.0, 5.0, seconds);
-    settings.setValue ("castOffset", offset);
+    std::vector<Active> out;
+    for (size_t i = 0; i < tvs.size(); ++i)
+        if (tvs[i].isPulling())
+            out.push_back ({ &tvs[i], tvNames[i] });
+    if (sonos.isPulling())
+        out.push_back ({ &sonos, sonosId });
+    return out;
 }
 
-void CastControl::measure (bool tvSide)
+double CastControl::getDelay (const juce::String& id) const { return entry (id)->getDoubleAttribute ("delay", 0.0); }
+
+void CastControl::setDelay (const juce::String& id, double seconds)
 {
-    measuringTv = tvSide;
+    entry (id)->setAttribute ("delay", juce::jlimit (0.0, maxDelay, seconds));
+    save();
+}
+
+void CastControl::measure (const juce::String& id)
+{
     note.clear();
-    if (! meter.start (tvSide ? static_cast<CastTarget&> (tv) : sonos))
-        return;
+    for (auto& a : playing())
+        if (a.id == id)
+        {
+            measuring = id;
+            meter.start (*a.target);
+        }
 }
 
 juce::String CastControl::status() const
 {
     if (meter.getState() == DelayMeter::State::listening)
-        return "Listening for chirps. Keep the Mac near the speaker and stay quiet.";
+        return "Listening for chirps from " + measuring + ". Keep the Mac near it and stay quiet.";
     if (meter.getState() == DelayMeter::State::working)
         return "Working it out...";
+    juce::StringArray lines;
     if (note.isNotEmpty())
-        return note;
-    if (tv.getState() == State::connecting || tv.getState() == State::waiting)
-        return "Connecting to " + tv.getName() + "...";
+        lines.add (note);
+    for (size_t i = 0; i < tvs.size(); ++i)
+        if (tvs[i].getState() == State::connecting || tvs[i].getState() == State::waiting)
+            lines.add ("Connecting to " + tvNames[i] + "...");
     if (sonos.getState() == State::connecting || sonos.getState() == State::waiting)
-        return "Connecting to Sonos...";
-    if (tv.isSearching() || sonos.isSearching())
-        return "Looking...";
-    if (! anyLive())
-        return {};
-    juce::String s ("Casting.");
-    for (auto* t : { static_cast<const CastTarget*> (&tv), static_cast<const CastTarget*> (&sonos) })
-        if (t->isPulling())
-            s << (t == &tv ? " TV: " : " Sonos: ")
-              << (t->isTracking() ? (juce::String (juce::roundToInt (t->getDrift() * 1000.0)) + " ms off.") : juce::String ("checking its timing..."));
-    return s;
+        lines.add ("Connecting to Sonos...");
+    if (finder.isSearching() || sonos.isSearching())
+        lines.add ("Looking...");
+    for (auto& a : playing())
+        lines.add (a.id + ": " + (a.target->isTracking() ? juce::String (juce::roundToInt (a.target->getDrift() * 1000.0)) + " ms off"
+                                                         : juce::String ("checking its timing...")));
+    return lines.joinIntoString ("\n");
 }
 
-void CastControl::watch (CastTarget& t, State& seen, const juce::String& title)
+void CastControl::watch (CastTarget& t, State& seen)
 {
     const auto state = t.getState();
     if (state == seen)
         return;
     const auto before = seen;
     seen = state;
-    if (state == State::live)
-        note.clear();
     if (state == State::failed || (state == State::idle && before == State::live))
     {
-        const auto why = t.getError();
+        const auto why = t.getError(), name = t.getName();
         if (&t == &sonos)
             sonos.setRooms ({});
         else
             t.stop();
         seen = State::idle;
         if (state == State::failed && onError)
-            onError (title, why);
+            onError ("Couldn't cast to " + name, why);
     }
 }
 
 void CastControl::tick()
 {
-    watch (tv, seenTv, "Couldn't cast to the TV");
-    watch (sonos, seenSonos, "Couldn't cast to Sonos");
+    for (size_t i = 0; i < tvs.size(); ++i)
+        watch (tvs[i], seenTvs[i]);
+    watch (sonos, seenSonos);
 
-    const bool both = tv.isPulling() && sonos.isPulling();
-    tv.hold = both ? juce::jmax (0.0, offset) : 0.0;
-    sonos.hold = both ? juce::jmax (0.0, -offset) : 0.0;
+    for (size_t i = 0; i < tvs.size(); ++i)
+        if (tvs[i].isActive())
+        {
+            auto* e = entry (tvNames[i]);
+            const auto location = e->getStringAttribute ("location");
+            if (! volumes.isRefused (location))
+                continue;
+            const int v = volumes.get (location);
+            tvs[i].gain = (float) (v * v) / 10000.0f;
+            if (e->getIntAttribute ("volume", -1) != v)
+            {
+                e->setAttribute ("volume", v);
+                save();
+            }
+        }
+
+    const auto now = playing();
+    double longest = 0.0;
+    for (auto& a : now)
+        longest = juce::jmax (longest, getDelay (a.id));
+    const bool mac = isMacMuted != nullptr && ! isMacMuted();
+    if (mac)
+        longest = juce::jmax (longest, getDelay (macId));
+    for (auto& a : now)
+        a.target->hold = longest - getDelay (a.id);
+    if (onMacHold)
+        onMacHold (mac ? longest - getDelay (macId) : 0.0);
 
     meter.tick();
     if (meter.getState() == DelayMeter::State::failed)
@@ -146,18 +266,14 @@ void CastControl::tick()
     }
     else if (meter.getState() == DelayMeter::State::done)
     {
-        (measuringTv ? tvDelay : sonosDelay) = meter.getDelay();
-        auto& target = measuringTv ? static_cast<CastTarget&> (tv) : sonos;
-        settings.setValue (measuringTv ? "castLagTv" : "castLagSonos", target.getLag());
-        target.setReference (target.getLag());
-        note = juce::String (measuringTv ? "TV" : "Sonos") + " delay: " + juce::String (meter.getDelay(), 2) + " s. ";
-        if (tvDelay >= 0.0 && sonosDelay >= 0.0)
-        {
-            setOffset (sonosDelay - tvDelay);
-            note << "Timing set.";
-        }
-        else
-            note << (measuringTv ? "Now measure at a Sonos speaker." : "Now measure at the TV.");
+        for (auto& a : now)
+            if (a.id == measuring)
+            {
+                entry (a.id)->setAttribute ("lag", a.target->getLag());
+                a.target->setReference (a.target->getLag());
+            }
+        setDelay (measuring, meter.getDelay());
+        note = measuring + " measured: " + juce::String (meter.getDelay(), 2) + " s late.";
         meter.clear();
     }
 }
@@ -178,6 +294,31 @@ void CastPanel::Row::resized()
     auto r = getLocalBounds();
     volume.setBounds (r.removeFromRight (130).reduced (0, 3));
     on.setBounds (r);
+}
+
+CastPanel::DelayRow::DelayRow()
+{
+    name.setColour (juce::Label::textColourId, colours::text);
+    name.setMinimumHorizontalScale (0.7f);
+    delay.setSliderStyle (juce::Slider::LinearBar);
+    delay.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+    delay.setRange (0.0, CastControl::maxDelay, 0.01);
+    delay.setNumDecimalPlacesToDisplay (2);
+    delay.setTextValueSuffix (" s");
+    delay.setColour (juce::Slider::trackColourId, colours::accent.withAlpha (0.45f));
+    measure.setTooltip ("Put the Mac near this one, then click. It plays three chirps and times them with the mic.");
+    addAndMakeVisible (name);
+    addAndMakeVisible (delay);
+    addAndMakeVisible (measure);
+}
+
+void CastPanel::DelayRow::resized()
+{
+    auto r = getLocalBounds();
+    measure.setBounds (r.removeFromRight (76).reduced (0, 2));
+    r.removeFromRight (6);
+    delay.setBounds (r.removeFromRight (150).reduced (0, 3));
+    name.setBounds (r);
 }
 
 CastPanel::CastPanel (CastControl& c, std::function<bool()> isPowered, std::function<bool()> isMacMuted, std::function<void (bool)> setMac)
@@ -216,25 +357,14 @@ CastPanel::CastPanel (CastControl& c, std::function<bool()> isPowered, std::func
                 safe->cast.setSonosAddress (text);
         }), false);
     };
-    measureTv.setTooltip ("Put the Mac near the TV's speakers, then click. It plays three chirps.");
-    measureSonos.setTooltip ("Put the Mac near a Sonos speaker that's playing, then click. It plays three chirps.");
-    measureTv.onClick = [this] { cast.measure (true); };
-    measureSonos.onClick = [this] { cast.measure (false); };
-    for (auto* b : { &findTv, &findSonos, &sonosAddress, &measureTv, &measureSonos })
+    for (auto* b : { &findTv, &findSonos, &sonosAddress })
         addAndMakeVisible (b);
-
-    offset.setSliderStyle (juce::Slider::LinearHorizontal);
-    offset.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
-    offset.setRange (-5.0, 5.0, 0.01);
-    offset.setDoubleClickReturnValue (true, 0.0);
-    offset.onValueChange = [this] { cast.setOffset (offset.getValue()); };
-    addAndMakeVisible (offset);
 
     muteMac.setToggleState (macMuted(), juce::dontSendNotification);
     muteMac.onClick = [this, setMac] { setMac (muteMac.getToggleState()); };
     addAndMakeVisible (muteMac);
 
-    setSize (400, 460);
+    setSize (420, 460);
     rebuild();
     startTimerHz (10);
 }
@@ -247,6 +377,10 @@ juce::String CastPanel::layoutKey() const
     k << "|";
     for (auto& r : cast.sonos.getRooms())
         k << r.uuid << r.name << r.location << ";";
+    k << "|";
+    for (auto& a : cast.playing())
+        k << a.id << ";";
+    k << (int) macMuted();
     return k;
 }
 
@@ -263,30 +397,44 @@ void CastPanel::rebuild()
     shownKey = layoutKey();
     tvRows.clear();
     roomRows.clear();
+    delayRows.clear();
     for (auto& d : cast.tvChoices())
     {
         auto row = std::make_unique<Row>();
         row->on.setButtonText (d.name);
-        row->on.onClick = [this, d, button = &row->on] {
-            if (button->getToggleState())
-                cast.startTv (d);
-            else
-                cast.tv.stop();
-        };
+        row->id = d.name;
+        row->on.onClick = [this, d, button = &row->on] { cast.setTv (d, button->getToggleState()); };
         setUpVolume (*row, d.location);
         tvRows.push_back (std::move (row));
     }
     for (auto& r : cast.sonos.getRooms())
     {
         auto row = std::make_unique<Row>();
-        row->uuid = r.uuid;
+        row->id = r.uuid;
         row->on.setButtonText (r.name);
         row->on.onClick = [this, id = r.uuid, button = &row->on] { cast.setRoom (id, button->getToggleState()); };
         setUpVolume (*row, r.location);
         roomRows.push_back (std::move (row));
     }
-    const int rows = (int) tvRows.size() + (int) roomRows.size();
-    setSize (400, 348 + rows * 28);
+    juce::StringArray ids;
+    for (auto& a : cast.playing())
+        ids.add (a.id);
+    if (! ids.isEmpty() && ! macMuted())
+        ids.add (CastControl::macId);
+    for (auto& id : ids)
+    {
+        auto row = std::make_unique<DelayRow>();
+        row->id = id;
+        row->name.setText (id, juce::dontSendNotification);
+        row->delay.setValue (cast.getDelay (id), juce::dontSendNotification);
+        row->delay.onValueChange = [this, id, slider = &row->delay] { cast.setDelay (id, slider->getValue()); };
+        row->measure.onClick = [this, id] { cast.measure (id); };
+        row->measure.setVisible (id != CastControl::macId);
+        addAndMakeVisible (*row);
+        delayRows.push_back (std::move (row));
+    }
+    const int rows = (int) tvRows.size() + (int) roomRows.size() + (int) delayRows.size();
+    setSize (420, 330 + rows * 28 + (int) delayRows.size() * 16);
     resized();
     timerCallback();
 }
@@ -309,20 +457,21 @@ void CastPanel::timerCallback()
             row.volume.setValue (v, juce::dontSendNotification);
     };
     for (auto& r : tvRows)
-        refresh (*r, cast.tv.isActive() && cast.tv.getName() == r->on.getButtonText());
+        refresh (*r, cast.isTvOn (r->id));
     for (auto& r : roomRows)
-        refresh (*r, wanted.contains (r->uuid));
+        refresh (*r, wanted.contains (r->id));
 
-    findTv.setEnabled (! cast.tv.isSearching());
+    findTv.setEnabled (! cast.isFindingTvs());
     findSonos.setEnabled (! cast.sonos.isSearching());
     const bool free = cast.meter.getState() == DelayMeter::State::idle;
-    measureTv.setEnabled (free && cast.tv.isPulling());
-    measureSonos.setEnabled (free && cast.sonos.isPulling());
-    if (! offset.isMouseButtonDown())
-        offset.setValue (cast.getOffset(), juce::dontSendNotification);
-    const double o = cast.getOffset();
-    delayText.setText (std::abs (o) < 0.005 ? juce::String ("No extra delay. Drag left to hold back Sonos, right to hold back the TV.")
-                                            : juce::String (o > 0.0 ? "TV" : "Sonos") + " held back " + juce::String (std::abs (o), 2) + " s",
+    for (auto& r : delayRows)
+    {
+        r->measure.setEnabled (free);
+        if (! r->delay.isMouseButtonDown())
+            r->delay.setValue (cast.getDelay (r->id), juce::dontSendNotification);
+    }
+    delayText.setText (delayRows.empty() ? "Start casting, then measure each one or drag by ear."
+                                         : "Sounds late? Drag it right. Sounds early? Drag it left.",
                        juce::dontSendNotification);
     statusText.setText (power ? cast.status() : "Turn POWER on to cast.", juce::dontSendNotification);
 }
@@ -352,12 +501,8 @@ void CastPanel::resized()
     r.removeFromTop (14);
     header (delayTitle, {});
     delayText.setBounds (r.removeFromTop (22));
-    offset.setBounds (r.removeFromTop (28));
-    r.removeFromTop (6);
-    auto line = r.removeFromTop (28);
-    measureTv.setBounds (line.removeFromLeft (line.getWidth() / 2 - 4));
-    line.removeFromLeft (8);
-    measureSonos.setBounds (line);
+    for (auto& row : delayRows)
+        row->setBounds (r.removeFromTop (28));
     r.removeFromTop (12);
     muteMac.setBounds (r.removeFromTop (26));
     r.removeFromTop (6);

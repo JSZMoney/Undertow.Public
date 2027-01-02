@@ -119,6 +119,8 @@ void collectServices (const juce::XmlElement& e, const Address& base, std::map<j
 }
 }
 
+juce::String subnetOf (const juce::String& ip) { return ip.upToLastOccurrenceOf (".", true, false); }
+juce::String hostOf (const juce::String& location) { return location.fromFirstOccurrenceOf ("//", false, false).upToFirstOccurrenceOf ("/", false, false).upToFirstOccurrenceOf (":", false, false); }
 double now() { return juce::Time::getMillisecondCounterHiRes() * 0.001; }
 
 int sendFlags (int fd)
@@ -190,6 +192,7 @@ bool describe (const juce::String& location, Device& d, juce::String* localIp)
     d.name = textOf (*xml, "friendlyName");
     if (d.name.isEmpty())
         d.name = a.host;
+    d.maker = textOf (*xml, "manufacturer");
     d.location = location;
     d.host = a.host;
     d.port = a.port;
@@ -286,6 +289,79 @@ juce::StringArray search (const juce::String& target, double seconds, const std:
     return locations;
 }
 
+juce::StringArray scan (const juce::String& subnet, int port, const std::atomic<bool>& quitting)
+{
+    juce::StringArray found;
+    juce::CriticalSection foundLock;
+    juce::ThreadPool pool { juce::ThreadPoolOptions{}.withNumberOfThreads (48) };
+    for (int i = 1; i < 255; ++i)
+        pool.addJob ([&, i] {
+            juce::StreamingSocket s;
+            const auto ip = subnet + juce::String (i);
+            if (! quitting && s.connect (ip, port, 900))
+            {
+                const juce::ScopedLock sl (foundLock);
+                found.add (ip);
+            }
+        });
+    while (pool.getNumJobs() > 0)
+        juce::Thread::sleep (20);
+    return found;
+}
+
+juce::String RouterPort::service() const
+{
+    const auto s = gateway.find (":WANIPConnection:");
+    return s.isNotEmpty() ? s : gateway.find (":WANPPPConnection:");
+}
+
+bool RouterPort::open (const juce::String& localIp, int port, const std::atomic<bool>& quitting, juce::String& outside, juce::String& problem)
+{
+    if (service().isEmpty())
+        for (auto& location : search ("urn:schemas-upnp-org:device:InternetGatewayDevice:1", 3.0, quitting))
+        {
+            Device d;
+            if (service().isEmpty() && describe (location, d))
+                gateway = d;
+        }
+    if (service().isEmpty())
+    {
+        problem = "This device is on another network, and your router didn't offer to open a port. Turn on UPnP in the eero app and try again.";
+        return false;
+    }
+    gateway.name = "The router";
+    const auto reply = soap (gateway, service(), "GetExternalIPAddress", {}, 5000, problem);
+    outside = reply != nullptr ? textOf (*reply, "NewExternalIPAddress") : juce::String();
+    if (outside.isEmpty())
+        return false;
+    if (opened == port)
+        return true;
+    for (const int lease : { 86400, 0 })
+    {
+        juce::String args;
+        args << "<NewRemoteHost></NewRemoteHost><NewExternalPort>" << port << "</NewExternalPort><NewProtocol>TCP</NewProtocol>"
+             << "<NewInternalPort>" << port << "</NewInternalPort><NewInternalClient>" << localIp << "</NewInternalClient>"
+             << "<NewEnabled>1</NewEnabled><NewPortMappingDescription>Undertow Rack</NewPortMappingDescription><NewLeaseDuration>"
+             << lease << "</NewLeaseDuration>";
+        if (soap (gateway, service(), "AddPortMapping", args, 8000, problem) != nullptr)
+        {
+            opened = port;
+            return true;
+        }
+    }
+    return false;
+}
+
+void RouterPort::close()
+{
+    if (opened == 0)
+        return;
+    juce::String args, ignored;
+    args << "<NewRemoteHost></NewRemoteHost><NewExternalPort>" << opened << "</NewExternalPort><NewProtocol>TCP</NewProtocol>";
+    opened = 0;
+    soap (gateway, service(), "DeletePortMapping", args, 3000, ignored);
+}
+
 int Volumes::get (const juce::String& location) const
 {
     const juce::ScopedLock sl (lock);
@@ -293,8 +369,23 @@ int Volumes::get (const juce::String& location) const
     return it != known.end() ? it->second : -1;
 }
 
+bool Volumes::isRefused (const juce::String& location) const
+{
+    const juce::ScopedLock sl (lock);
+    return refused.count (location) > 0;
+}
+
+void Volumes::setOwn (const juce::String& location, int volume)
+{
+    const juce::ScopedLock sl (lock);
+    refused.insert (location);
+    known[location] = juce::jlimit (0, 100, volume);
+}
+
 void Volumes::request (const juce::String& location)
 {
+    if (isRefused (location))
+        return;
     jobs.addJob ([this, location] {
         Device d;
         juce::String problem;
@@ -305,7 +396,7 @@ void Volumes::request (const juce::String& location)
         const auto text = reply != nullptr ? textOf (*reply, "CurrentVolume") : juce::String();
         const juce::ScopedLock sl (lock);
         devices[location] = d;
-        if (text.isNotEmpty() && wanted.count (location) == 0)
+        if (text.isNotEmpty() && wanted.count (location) == 0 && refused.count (location) == 0)
             known[location] = juce::jlimit (0, 100, text.getIntValue());
     });
 }
@@ -313,6 +404,11 @@ void Volumes::request (const juce::String& location)
 void Volumes::set (const juce::String& location, int volume)
 {
     const juce::ScopedLock sl (lock);
+    if (refused.count (location) > 0)
+    {
+        known[location] = juce::jlimit (0, 100, volume);
+        return;
+    }
     const bool queued = wanted.count (location) > 0;
     wanted[location] = known[location] = juce::jlimit (0, 100, volume);
     if (! queued)
@@ -332,8 +428,13 @@ void Volumes::send (const juce::String& location)
     juce::String problem;
     if (quit || (d.controls.empty() && ! describe (location, d)))
         return;
-    soap (d, d.find (":RenderingControl:"), "SetVolume",
-          "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>" + juce::String (volume) + "</DesiredVolume>",
-          3000, problem);
+    const bool ok = soap (d, d.find (":RenderingControl:"), "SetVolume",
+                          "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>" + juce::String (volume) + "</DesiredVolume>",
+                          3000, problem) != nullptr;
+    if (! ok && problem.contains ("refused"))
+    {
+        const juce::ScopedLock sl (lock);
+        refused.insert (location);
+    }
 }
 }

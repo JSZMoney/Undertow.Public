@@ -182,6 +182,7 @@ private:
         if (format == Format::wav)
             writeWavHeader();
         delayed.clear();
+        level = owner.gain.load();
         probeAt = -1;
         skip = 0;
         inL.clear();
@@ -303,7 +304,7 @@ private:
                 probeAt = -1;
         }
 
-        const auto target = (size_t) (juce::jlimit (0.0, 10.0, owner.hold.load()) * streamRate);
+        const auto target = (size_t) (juce::jlimit (0.0, 15.0, owner.hold.load()) * streamRate);
         while (delayed.size() < target)
             delayed.push_back ({ 0.0f, 0.0f });
         while (delayed.size() > target)
@@ -317,6 +318,7 @@ private:
                 put (0.0f);
                 ++owner.framesOut;
             }
+        const float wantedLevel = owner.gain.load();
         for (int i = 0; i < n; ++i)
         {
             if (skip > 0)
@@ -326,8 +328,9 @@ private:
             }
             ++owner.framesOut;
             delayed.push_back ({ l[i], r[i] });
-            put (delayed.front().first);
-            put (delayed.front().second);
+            level += (wantedLevel - level) * 0.002f;
+            put (delayed.front().first * level);
+            put (delayed.front().second * level);
             delayed.pop_front();
         }
     }
@@ -373,6 +376,7 @@ private:
     std::vector<float> inL, inR, outL, outR, probeSignal;
     std::deque<std::pair<float, float>> delayed;
     int probeAt = -1, skip = 0;
+    float level = 1.0f;
     juce::WindowedSincInterpolator resampleL, resampleR;
 };
 
@@ -428,7 +432,7 @@ private:
         {
             const double before = sent(), started = now();
             juce::String problem;
-            const auto reply = upnp::soap (d, upnp::avTransport, "GetPositionInfo", "<InstanceID>0</InstanceID>", 1500, problem);
+            const auto reply = upnp::soap (d, upnp::avTransport, "GetPositionInfo", "<InstanceID>0</InstanceID>", 800, problem);
             if (now() - started > 0.25 || reply == nullptr)
             {
                 wait (60);
@@ -501,6 +505,16 @@ private:
 CastTarget::CastTarget() : fifoL ((size_t) fifoSize), fifoR ((size_t) fifoSize) {}
 CastTarget::~CastTarget() = default;
 void CastTarget::closeServer() { server.reset(); }
+
+void CastTarget::prepareToQuit()
+{
+    quit = true;
+    if (tracker != nullptr)
+    {
+        tracker->signalThreadShouldExit();
+        tracker->notify();
+    }
+}
 
 void CastTarget::shutdown()
 {
@@ -616,9 +630,9 @@ void CastTarget::stop()
     wanted = false;
     state = State::idle;
     control.addJob ([this, ticket] {
+        disconnect();
         server.reset();
         if (tickets.load() == ticket)
             state = State::idle;
-        disconnect();
     });
 }

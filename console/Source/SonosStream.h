@@ -29,6 +29,7 @@ private:
 
     static std::vector<Group> readGroups (const upnp::Device&);
     static bool command (const Room&, const juce::String& action, const juce::String& args, juce::String& problem);
+    static void silence (const Room&);
     static bool leave (const Room&, juce::String& problem);
     static bool join (const Room&, const juce::String& lead, juce::String& problem);
 
@@ -36,8 +37,6 @@ private:
     void disconnect() override;
     bool arrange (const upnp::Device&, const Room& lead, const std::vector<Room>& others, juce::String& problem);
     void restore();
-    bool openRouterPort (const juce::String& localIp, juce::String& outside, juce::String& problem);
-    void closeRouterPort();
     std::vector<Room> wantedRooms() const;
 
     static constexpr int routerPort = 53535;
@@ -46,8 +45,8 @@ private:
     juce::StringArray wanted;
     std::atomic<bool> searching { false };
 
-    upnp::Device current, gateway;
+    upnp::Device current;
+    upnp::RouterPort router;
     Room leadRoom;
     std::vector<Group> original;
-    bool portOpen = false;
 };

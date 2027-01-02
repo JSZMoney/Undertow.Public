@@ -25,15 +25,18 @@ public:
     juce::String getError() const;
     void clearError();
     void stop();
+    void prepareToQuit();
 
     bool isPulling() const noexcept { return wanted.load (std::memory_order_relaxed); }
     void prepare (double newRate) { rate = newRate; }
     void capture (const float* l, const float* r, int n) noexcept;
 
     std::atomic<double> hold { 0.0 };
+    std::atomic<float> gain { 1.0f };
     double getLag() const { return lag.load(); }
     double getDrift() const { return drift.load(); }
     bool isTracking() const { return tracking.load(); }
+    void clearReference() { reference = -1.0; referenceChanged = true; }
     void setReference (double lagAtCalibration) { reference = lagAtCalibration; referenceChanged = true; }
 
     void requestProbe() { probeSentAt = 0.0; probeWanted = true; }

@@ -25,6 +25,12 @@ Undertow Rack (and **Microphone**, if you add an input channel). Allow it in Sys
 Privacy & Security. Because the builds aren't signed with a paid Apple certificate, macOS may ask
 again after an update.
 
+To build it on your own Mac instead (needs Apple's command line tools):
+
+```
+curl -fsSL https://raw.githubusercontent.com/JSZMoney/Undertow.Public/main/build-rack-mac.sh | bash
+```
+
 ## The mixer
 
 **Channels** (left). Click **+** to add one:
@@ -96,18 +102,21 @@ PRINT FX and each channel's REC decide what's on the tape. "Sends to" can stay o
   its menu (show the file, open the folder, eject). **View > Cassette Deck** hides the deck.
 
 **Cast** (the **CAST** button, or Mixer > Cast to TV and Sonos): sends the monitor mix, after its inserts,
-volume and limiter, to a DLNA TV and any of your Sonos rooms, each with its own volume.
+volume and limiter, to up to four DLNA TVs and any of your Sonos rooms, each with its own volume.
 
-- **TV**: on older Sony TVs, turn on Settings > Network > Renderer first, then click **Look for TVs**.
-- **Sonos**: tick rooms to play in them. Rack groups them, and puts your groups back when you stop.
-  If Sonos is on a different network (a second router), click **Speaker IP...** and enter one speaker's
-  address. Rack then asks your router (UPnP) to open port 53535 while it's casting, and closes it after.
-- **Timing**: **Measure at TV** and **Measure at Sonos** play three chirps and time them with the Mac's
-  mic. Carry the Mac near each one. After both, Rack holds back the faster one. The slider fine-tunes it.
+- **TVs**: the TV has to be on. Older Sonys need Settings > Network > Renderer. Samsungs may ask you to
+  allow the Mac. If a TV refuses volume changes (common with a soundbar), Rack turns its stream down instead.
+- **Sonos**: tick rooms to play in them. Rack stops what they're playing and groups them. When you untick
+  them it stops them, unloads its stream and puts your groups back.
+- **Another network** (a second router): click **Speaker IP...** and enter one Sonos speaker's address. Rack
+  then looks for TVs on that network too, and asks your router (UPnP) to open a port for each one while casting
+  (53535 for Sonos, 53541 to 53544 for TVs).
+- **Delay**: each one has its own. Put the Mac next to it and click **Measure** (three chirps, timed with the
+  Mac's mic), or drag by ear. Everything is held back to match the slowest.
+- **Mute this Mac while casting**: turn it off and the Mac plays too, held back to match.
+- Each device runs on its own clock, so Rack keeps checking how far along it is and nudges its speed (0.3% at
+  most) to hold it in place. After a dropout it skips ahead. The window shows how far off each one is.
 - It's uncompressed 44.1 kHz stereo and plays a few seconds late. Good for music, not video.
-- **Mute this Mac while casting** keeps the Mac quiet so you don't hear it early.
-- The TV and Sonos run on their own clocks, so Rack keeps checking how far along each one is and nudges its
-  speed (0.3% at most) to hold it in place. After a dropout it skips ahead. The window shows how far off each is.
 - Turning POWER off or quitting Rack stops everything.
 
 **STEMS** (top): split songs into **Vocals, Drums, Bass and Instruments**, plus an **Instrumental**

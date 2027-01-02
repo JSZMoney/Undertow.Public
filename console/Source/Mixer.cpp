@@ -406,8 +406,12 @@ void Mixer::prepare (double newSampleRate, int maxBlockSize)
     sampleRate = newSampleRate;
     blockSize = juce::jlimit (16, sysaudio::maxBlock, maxBlockSize);
     tape.prepare (sampleRate, blockSize);
-    tv.prepare (newSampleRate);
+    for (auto& tv : tvs)
+        tv.prepare (newSampleRate);
     sonos.prepare (newSampleRate);
+    laterL.assign ((size_t) (sampleRate * 16.0), 0.0f);
+    laterR.assign (laterL.size(), 0.0f);
+    laterAt = laterBy = 0;
 
     const juce::SpinLock::ScopedLockType sl (structureLock);
     for (auto& c : channels)
@@ -617,9 +621,15 @@ void Mixer::render (const sysaudio::Block& block) noexcept
     }
     mainMeter.push (block.mainL, block.mainR, n);
     mainLimiter.process (block.mainL, block.mainR, n);
-    tv.capture (block.mainL, block.mainR, n);
+    bool casting = sonos.isPulling();
+    for (auto& tv : tvs)
+    {
+        tv.capture (block.mainL, block.mainR, n);
+        casting = casting || tv.isPulling();
+    }
     sonos.capture (block.mainL, block.mainR, n);
-    if (castMutesLocal.load (std::memory_order_relaxed) && (tv.isPulling() || sonos.isPulling()))
+    delayLocal (block.mainL, block.mainR, n, casting);
+    if (casting && castMutesLocal.load (std::memory_order_relaxed))
     {
         std::fill (block.mainL, block.mainL + n, 0.0f);
         std::fill (block.mainR, block.mainR + n, 0.0f);
@@ -638,6 +648,36 @@ void Mixer::render (const sysaudio::Block& block) noexcept
 }
 
 //==============================================================================
+void Mixer::delayLocal (float* l, float* r, int n, bool casting) noexcept
+{
+    const size_t size = laterL.size();
+    if (size == 0)
+        return;
+    const auto wanted = casting ? juce::jmin (size - 1, (size_t) (juce::jmax (0.0, localDelay.load (std::memory_order_relaxed)) * sampleRate)) : (size_t) 0;
+    const float step = 1.0f / (float) (0.02 * sampleRate);
+    for (int i = 0; i < n; ++i)
+    {
+        laterL[laterAt] = l[i];
+        laterR[laterAt] = r[i];
+        if (laterBy != wanted)
+        {
+            laterGain -= step;
+            if (laterGain <= 0.0f)
+            {
+                laterGain = 0.0f;
+                laterBy = wanted;
+            }
+        }
+        else if (laterGain < 1.0f)
+            laterGain = juce::jmin (1.0f, laterGain + step);
+        const size_t from = laterAt >= laterBy ? laterAt - laterBy : laterAt + size - laterBy;
+        l[i] = laterL[from] * laterGain;
+        r[i] = laterR[from] * laterGain;
+        if (++laterAt == size)
+            laterAt = 0;
+    }
+}
+
 std::unique_ptr<juce::XmlElement> Mixer::saveState() const
 {
     auto xml = std::make_unique<juce::XmlElement> ("MIXER");

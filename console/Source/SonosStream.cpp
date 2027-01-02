@@ -8,7 +8,6 @@ namespace
 const juce::String instance ("<InstanceID>0</InstanceID>");
 
 juce::String descriptionOf (const juce::String& address) { return "http://" + address + ":1400/xml/device_description.xml"; }
-juce::String subnetOf (const juce::String& ip) { return ip.upToLastOccurrenceOf (".", true, false); }
 
 juce::String uriArgs (const juce::String& uri, const juce::String& meta)
 {
@@ -133,6 +132,13 @@ bool SonosStream::command (const Room& room, const juce::String& action, const j
     return upnp::soap (d, avTransport, action, args, 8000, problem) != nullptr;
 }
 
+void SonosStream::silence (const Room& room)
+{
+    juce::String ignored;
+    command (room, "Stop", instance, ignored);
+    command (room, "SetAVTransportURI", uriArgs ("x-rincon-queue:" + room.uuid + "#0", {}), ignored);
+}
+
 bool SonosStream::leave (const Room& room, juce::String& problem)
 {
     return command (room, "BecomeCoordinatorOfStandaloneGroup", instance, problem);
@@ -161,8 +167,8 @@ bool SonosStream::arrange (const upnp::Device& d, const Room& lead, const std::v
                 present = g.members;
         }
     for (auto& r : present)
-        if (r.uuid != lead.uuid && ! isIn (others, r))
-            leave (r, problem);
+        if (r.uuid != lead.uuid && ! isIn (others, r) && leave (r, problem))
+            silence (r);
     bool ok = true;
     for (auto& r : others)
         if (! isIn (present, r))
@@ -172,79 +178,37 @@ bool SonosStream::arrange (const upnp::Device& d, const Room& lead, const std::v
 
 void SonosStream::restore()
 {
-    if (original.empty())
-        return;
     const auto before = std::move (original);
     original.clear();
     juce::String ignored;
-    std::map<juce::String, juce::String> leads;
-    for (auto& g : readGroups (current))
-        for (auto& m : g.members)
-            leads[m.uuid] = g.lead;
-    if (leads.empty())
-        return;
-    for (auto& g : before)
-        for (auto& m : g.members)
-            if (m.uuid == g.lead && leads[m.uuid] != m.uuid)
-                leave (m, ignored);
-    for (auto& g : before)
-        for (auto& m : g.members)
-            if (m.uuid != g.lead && leads[m.uuid] != g.lead)
-                join (m, g.lead, ignored);
-}
-
-bool SonosStream::openRouterPort (const juce::String& localIp, juce::String& outside, juce::String& problem)
-{
-    if (gateway.controls.empty())
-        for (auto& location : upnp::search ("urn:schemas-upnp-org:device:InternetGatewayDevice:1", 3.0, quit))
-        {
-            upnp::Device d;
-            if (upnp::describe (location, d) && (d.find (":WANIPConnection:").isNotEmpty() || d.find (":WANPPPConnection:").isNotEmpty()))
-            {
-                gateway = d;
-                break;
-            }
-        }
-    auto service = gateway.find (":WANIPConnection:");
-    if (service.isEmpty())
-        service = gateway.find (":WANPPPConnection:");
-    if (service.isEmpty())
+    for (int attempt = 0; attempt < 3; ++attempt)
     {
-        problem = "The Sonos speakers are on another network, and your router didn't offer to open a port. Turn on UPnP in the eero app and try again.";
-        return false;
+        std::map<juce::String, juce::String> leads;
+        for (auto& g : readGroups (current))
+            for (auto& m : g.members)
+                leads[m.uuid] = g.lead;
+        if (leads.empty())
+            return;
+        int changes = 0;
+        for (auto& g : before)
+            for (auto& m : g.members)
+                if (m.uuid == g.lead && leads[m.uuid] != m.uuid)
+                {
+                    if (leave (m, ignored))
+                        silence (m);
+                    ++changes;
+                }
+        for (auto& g : before)
+            for (auto& m : g.members)
+                if (m.uuid != g.lead && leads[m.uuid] != g.lead)
+                {
+                    join (m, g.lead, ignored);
+                    ++changes;
+                }
+        if (changes == 0)
+            return;
+        juce::Thread::sleep (300);
     }
-    gateway.name = "The router";
-    const auto reply = upnp::soap (gateway, service, "GetExternalIPAddress", {}, 5000, problem);
-    outside = reply != nullptr ? upnp::textOf (*reply, "NewExternalIPAddress") : juce::String();
-    if (outside.isEmpty())
-        return false;
-    for (const int lease : { 86400, 0 })
-    {
-        juce::String args;
-        args << "<NewRemoteHost></NewRemoteHost><NewExternalPort>" << routerPort << "</NewExternalPort><NewProtocol>TCP</NewProtocol>"
-             << "<NewInternalPort>" << routerPort << "</NewInternalPort><NewInternalClient>" << localIp << "</NewInternalClient>"
-             << "<NewEnabled>1</NewEnabled><NewPortMappingDescription>Undertow Rack</NewPortMappingDescription><NewLeaseDuration>"
-             << lease << "</NewLeaseDuration>";
-        if (upnp::soap (gateway, service, "AddPortMapping", args, 8000, problem) != nullptr)
-        {
-            portOpen = true;
-            return true;
-        }
-    }
-    return false;
-}
-
-void SonosStream::closeRouterPort()
-{
-    if (! portOpen)
-        return;
-    portOpen = false;
-    auto service = gateway.find (":WANIPConnection:");
-    if (service.isEmpty())
-        service = gateway.find (":WANPPPConnection:");
-    juce::String args, ignored;
-    args << "<NewRemoteHost></NewRemoteHost><NewExternalPort>" << routerPort << "</NewExternalPort><NewProtocol>TCP</NewProtocol>";
-    upnp::soap (gateway, service, "DeletePortMapping", args, 3000, ignored);
 }
 
 void SonosStream::disconnect()
@@ -253,11 +217,12 @@ void SonosStream::disconnect()
     if (current.canPlay())
     {
         upnp::soap (current, avTransport, "Stop", instance, 3000, ignored);
+        upnp::soap (current, avTransport, "SetAVTransportURI", uriArgs ("x-rincon-queue:" + leadRoom.uuid + "#0", {}), 3000, ignored);
         restore();
     }
     current = {};
     leadRoom = {};
-    closeRouterPort();
+    router.close();
 }
 
 void SonosStream::connect (const std::function<bool()>& cancelled)
@@ -277,7 +242,7 @@ void SonosStream::connect (const std::function<bool()>& cancelled)
 
     juce::String problem, localIp, outside;
     if (current.canPlay() && leadRoom.uuid != lead.uuid)
-        upnp::soap (current, avTransport, "Stop", instance, 3000, problem);
+        silence (leadRoom);
 
     upnp::Device d;
     if (! upnp::describe (lead.location, d, &localIp) || ! d.canPlay())
@@ -289,21 +254,18 @@ void SonosStream::connect (const std::function<bool()>& cancelled)
     setPlaying (d);
     leadRoom = lead;
 
-    const bool across = subnetOf (d.host) != subnetOf (localIp);
-    if (across && ! portOpen && ! openRouterPort (localIp, outside, problem))
+    const bool across = upnp::subnetOf (d.host) != upnp::subnetOf (localIp);
+    if (across && ! router.open (localIp, routerPort, quit, outside, problem))
         return failed (problem);
-    if (across && outside.isEmpty())
-    {
-        auto service = gateway.find (":WANIPConnection:");
-        if (service.isEmpty())
-            service = gateway.find (":WANPPPConnection:");
-        const auto reply = upnp::soap (gateway, service, "GetExternalIPAddress", {}, 5000, problem);
-        outside = reply != nullptr ? upnp::textOf (*reply, "NewExternalIPAddress") : juce::String();
-    }
     if (cancelled())
         return;
     if (! openServer ({}, localIp, across ? routerPort : 0, Format::wav))
         return failed ("Couldn't open a port for the stream. Is tvcast.py still running?");
+    for (auto& g : readGroups (d))
+        for (auto& m : g.members)
+            if (m.uuid == g.lead
+                && (m.uuid == lead.uuid || std::any_of (others.begin(), others.end(), [&] (auto& o) { return o.uuid == m.uuid; })))
+                command (m, "Stop", instance, problem);
     if (! arrange (d, lead, others, problem))
         return failed (problem);
     if (cancelled())

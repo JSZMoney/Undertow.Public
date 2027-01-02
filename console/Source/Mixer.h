@@ -140,9 +140,11 @@ public:
     static constexpr float dimDb = -20.0f;
 
     TapeDeck tape;
-    TvStream tv;
+    static constexpr int maxTvs = 4;
+    std::array<TvStream, maxTvs> tvs;
     SonosStream sonos;
     std::atomic<bool> castMutesLocal { true };
+    std::atomic<double> localDelay { 0.0 };
 
     // Devices, saved with sessions (the engine Config is built from these)
     std::string outputUid, recordUid, inputUid;
@@ -175,6 +177,10 @@ private:
 
     // Audio thread only
     float gainMain = 0.0f;
+    std::vector<float> laterL, laterR;
+    size_t laterAt = 0, laterBy = 0;
+    float laterGain = 1.0f;
+    void delayLocal (float* l, float* r, int n, bool casting) noexcept;
     std::vector<float> mainL, mainR, recL, recR;
 
     JUCE_DECLARE_NON_COPYABLE (Mixer)
